@@ -1,0 +1,19 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+artifacts/
+publish/
+
+# IDE
+.vs/
+.vscode/
+*.user
+
+# Portable library / runtime data (do not version real sheets)
+/Data/
+**/PDF/
+*.pdf
+
+# Test results (fixtures under tests/ are NOT ignored)
+[Tt]est[Rr]esults/
+test-results/

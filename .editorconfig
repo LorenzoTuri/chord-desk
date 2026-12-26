@@ -1,0 +1,23 @@
+root = true
+
+# ChordDesk source conventions:
+#   UTF-8 (no BOM), spaces, trailing final newline, no trailing whitespace.
+#   4 spaces for C# / Razor / CSS / JS / XAML, 2 for project XML and JSON.
+
+[*]
+charset = utf-8
+trim_trailing_whitespace = true
+insert_final_newline = true
+
+[*.{cs,razor,css,js,xaml}]
+indent_style = space
+indent_size = 4
+
+[*.{csproj,props,targets,slnx,json,yml,yaml}]
+indent_style = space
+indent_size = 2
+
+[*.cs]
+csharp_style_namespace_declarations = file_scoped:suggestion
+dotnet_sort_system_directives_first = true
+dotnet_separate_import_directive_groups = false

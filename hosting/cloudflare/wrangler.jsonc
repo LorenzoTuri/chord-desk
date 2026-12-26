@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "chorddesk",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-01-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/oauth/*"]
+  },
+  "observability": {
+    "enabled": false
+  },
+  "vars": {
+    "GOOGLE_OAUTH_CLIENT_ID": "893733276426-rk1090ogp0oeksbjfpj4l7mebqssubji.apps.googleusercontent.com",
+    "PUBLIC_ORIGIN": "https://chorddesk.lorenzoturi1994.workers.dev"
+  },
+}

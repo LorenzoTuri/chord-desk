@@ -1,0 +1,437 @@
+using System.Globalization;
+using System.Net;
+using System.Text;
+using ChordDesk.App.Features.Settings;
+using ChordDesk.App.Features.Sheets;
+using ChordDesk.Core.Songs;
+
+namespace ChordDesk.App.Features.Printing;
+
+/// <summary>
+/// Builds a fully self-contained HTML document of a print request — local
+/// markup mirroring <c>SheetView</c> plus an embedded print stylesheet, no
+/// external assets or scripts. Used by the Android dedicated WebView; the
+/// Windows path prints the live /print page instead.
+/// </summary>
+public static class PrintHtmlBuilder
+{
+    public static string Build(PrintRequest request, bool useReaderSettings, bool darkPreview = false)
+    {
+        var document = request.Song.Document;
+        var chart = SheetParser.ForDocument(document, request.Song.Images);
+        var transpose = useReaderSettings ? request.Transpose : 0;
+        var capo = useReaderSettings
+            ? request.CapoOverride ?? document.Metadata.Capo
+            : document.Metadata.Capo;
+
+        var sb = new StringBuilder(4096);
+        sb.Append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>")
+          .Append(PrintCss)
+          .Append(NotationCss)
+          .Append(darkPreview ? DarkPreviewCss : "")
+          .Append("</style></head><body>");
+
+        RenderSheet(
+            sb, chart, document.Metadata.Title, document.Metadata.Artist,
+            MetaLine(document.Metadata, capo, transpose),
+            transpose, request.PreferFlats, ChordNaming.Original,
+            interactive: false, extraClass: " print",
+            subtitle: document.Metadata.Subtitle);
+
+        sb.Append("</body></html>");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// One sheet body shared by the print document and the native reader:
+    /// the same DOM <c>SheetView</c> renders — stable <c>data-bid</c> anchors
+    /// on the header, section headings (<c>{section.Id}-h</c>) and lines so
+    /// reader.js can measure and re-anchor. With <paramref name="interactive"/>
+    /// valid chords become <c>.chord-trigger</c> buttons carrying the
+    /// displayed token for the delegated click path. All user text and
+    /// attributes are HTML-encoded.
+    /// </summary>
+    internal static void RenderSheet(
+        StringBuilder sb,
+        SheetChart chart,
+        string? title,
+        string? artist,
+        string? metaLine,
+        int transpose,
+        bool preferFlats,
+        ChordNaming naming,
+        bool interactive,
+        string? extraClass = null,
+        string? subtitle = null)
+    {
+        sb.Append("<div class=\"sheet").Append(extraClass).Append("\">");
+
+        if (title is not null || artist is not null || subtitle is not null || metaLine is not null)
+        {
+            sb.Append("<header class=\"sheet-header\" data-bid=\"hdr\">");
+            if (title is not null)
+                sb.Append("<h1 class=\"sheet-title\">").Append(Enc(title)).Append("</h1>");
+            if (artist is not null)
+                sb.Append("<p class=\"sheet-artist\">").Append(Enc(artist)).Append("</p>");
+            if (subtitle is not null)
+                sb.Append("<p class=\"sheet-subtitle\">").Append(Enc(subtitle)).Append("</p>");
+            if (metaLine is not null)
+                sb.Append("<p class=\"sheet-meta\">").Append(Enc(metaLine)).Append("</p>");
+            sb.Append("</header>");
+        }
+
+        foreach (var section in chart.Sections)
+        {
+            sb.Append("<section class=\"sheet-section\" data-bid=\"").Append(Enc(section.Id)).Append("\">");
+            if (!string.IsNullOrWhiteSpace(section.Title))
+                sb.Append("<h3 class=\"section-title\" data-bid=\"").Append(Enc(section.Id + "-h"))
+                  .Append("\">").Append(Enc(section.Title)).Append("</h3>");
+            foreach (var line in section.Lines)
+            {
+                // Notation blocks carry the raw source — never re-tokenized.
+                if (line.Notation == ChordProNotationKind.Tab && line.Literal is { } tab)
+                {
+                    sb.Append("<div class=\"sheet-line sheet-tab sheet-notation\" data-bid=\"")
+                      .Append(Enc(line.Id)).Append("\"><span>")
+                      .Append(Enc(tab)).Append("</span></div>");
+                    continue;
+                }
+                if (line.Notation == ChordProNotationKind.Grid && line.Literal is { } grid)
+                {
+                    RenderGridLine(sb, grid, line.Id, line.GridBeats,
+                        transpose, preferFlats, naming, interactive);
+                    continue;
+                }
+                if (line.Image is { } image)
+                {
+                    // Validated data-URI PNG only; width/height give the
+                    // paginator real geometry before the image decodes.
+                    sb.Append("<div class=\"sheet-line sheet-image\" data-bid=\"")
+                      .Append(Enc(line.Id))
+                      .Append("\"><img src=\"").Append(Enc(image.DataUri))
+                      .Append("\" width=\"").Append(image.Width)
+                      .Append("\" height=\"").Append(image.Height)
+                      .Append("\" alt=\"Embedded image (").Append(image.Width)
+                      .Append(" × ").Append(image.Height).Append(" px)\">");
+                    if (line.ImageCaption is { } caption)
+                        sb.Append("<figcaption class=\"sheet-image-caption\">")
+                          .Append(Enc(caption)).Append("</figcaption>");
+                    sb.Append("</div>");
+                    continue;
+                }
+                if (line.Units.Count == 0)
+                {
+                    sb.Append("<div class=\"sheet-line spacer\" data-bid=\"")
+                      .Append(Enc(line.Id)).Append("\"></div>");
+                    continue;
+                }
+                sb.Append("<div class=\"sheet-line")
+                    .Append(line.ChordOnly ? " chord-only" : null)
+                    .Append(line.Comment ? " comment" : null);
+                if (line.CommentStyle is { } commentStyle)
+                    sb.Append(" comment-").Append(Enc(commentStyle));
+                sb.Append("\" data-bid=\"").Append(Enc(line.Id)).Append("\">");
+                foreach (var unit in line.Units)
+                {
+                    var chord = DisplayChord(unit.Chord, transpose, preferFlats, naming);
+                    var clickable = interactive && unit.Chord is not null
+                        && ChordTransposer.IsChordToken(unit.Chord);
+                    sb.Append("<span class=\"cu\">");
+                    if (clickable)
+                    {
+                        // a real button keeps Enter/Space and focus for free;
+                        // reader.js picks up clicks via delegation on clones
+                        sb.Append("<button type=\"button\" class=\"ch chord-trigger\" data-chord-token=\"")
+                          .Append(Enc(chord!))
+                          .Append("\" aria-label=\"Chord diagram for ").Append(Enc(chord!))
+                          .Append("\">").Append(Enc(chord!)).Append("</button>");
+                    }
+                    else
+                    {
+                        sb.Append("<span class=\"ch\">").Append(chord is null ? " " : Enc(chord)).Append("</span>");
+                    }
+                    if (!line.ChordOnly)
+                    {
+                        sb.Append("<span class=\"ly\">")
+                          .Append(unit.Lyric.Length == 0 ? " " : Enc(unit.Lyric))
+                          .Append("</span>");
+                    }
+                    sb.Append("</span>");
+                }
+                sb.Append("</div>");
+            }
+            sb.Append("</section>");
+        }
+
+        sb.Append("</div>");
+    }
+
+    /// <summary>Human-readable playing metadata line (key · capo · tempo · duration · tuning).</summary>
+    public static string? MetaLine(SongMetadata meta, int? capo, int transpose)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(meta.Key))
+            parts.Add($"key {meta.Key}");
+        if (capo is not null)
+            parts.Add($"capo {capo}");
+        if (!string.IsNullOrWhiteSpace(meta.Tempo))
+            parts.Add($"tempo {meta.Tempo}");
+        if (!string.IsNullOrWhiteSpace(meta.TimeSignature))
+            parts.Add($"time {meta.TimeSignature}");
+        if (meta.DurationSeconds is { } duration)
+            parts.Add(SongDuration.Format(duration));
+        if (!string.IsNullOrWhiteSpace(meta.Tuning))
+            parts.Add($"tuning {meta.Tuning}");
+        if (transpose != 0)
+            parts.Add($"display {(transpose > 0 ? "+" : "")}{transpose}");
+        return parts.Count == 0 ? null : string.Join("  ·  ", parts);
+    }
+
+    private static string? DisplayChord(string? chord, int transpose, bool preferFlats, ChordNaming naming)
+    {
+        if (chord is null || (transpose == 0 && naming == ChordNaming.Original))
+            return chord;
+        return ChordTransposer.FormatDisplay(chord, transpose, preferFlats, naming);
+    }
+
+    private static string Enc(string text) => WebUtility.HtmlEncode(text);
+
+    private enum GridSegKind { Space, Bar, Word, Tilde }
+
+    /// <summary>
+    /// One chord-grid source row: space-separated tokens with bar segments
+    /// detached from attached chords (<c>C:|</c> → <c>C</c> + <c>:|</c>).
+    /// Recognized chords between the first and last bar get
+    /// <see cref="DisplayChord"/> and — interactive only — the same
+    /// chord-trigger buttons as inline chords. Bare unbarred rows, leading
+    /// or trailing comment text, fillers (<c>.</c> <c>/</c> <c>%</c>
+    /// <c>%%</c> <c>~</c>) and unknown symbols stay literal — nothing is
+    /// evaluated or dropped.
+    /// </summary>
+    private static void RenderGridLine(
+        StringBuilder sb, string literal, string id, int gridBeats,
+        int transpose, bool preferFlats, ChordNaming naming, bool interactive)
+    {
+        var segs = TokenizeGrid(literal);
+        var firstBar = -1;
+        var lastBar = -1;
+        for (var i = 0; i < segs.Count; i++)
+        {
+            if (segs[i].Kind == GridSegKind.Bar)
+            {
+                if (firstBar < 0) firstBar = i;
+                lastBar = i;
+            }
+        }
+
+        sb.Append("<div class=\"sheet-line sheet-grid sheet-notation\" data-bid=\"")
+          .Append(Enc(id)).Append("\"><span class=\"sheet-grid-line\">");
+        var measureOpen = false;
+        for (var i = 0; i < segs.Count; i++)
+        {
+            var seg = segs[i];
+            if (seg.Kind == GridSegKind.Space)
+            {
+                sb.Append(seg.Text); // whitespace runs are encode-safe
+                continue;
+            }
+            if (seg.Kind == GridSegKind.Bar)
+            {
+                if (measureOpen)
+                {
+                    sb.Append("</span>");
+                    measureOpen = false;
+                }
+                sb.Append("<span class=\"sheet-grid-bar\">").Append(Enc(seg.Text)).Append("</span>");
+                // the closing bar ends the last measure — never open an
+                // empty trailing one (trailing text stays a plain token)
+                if (i < lastBar)
+                {
+                    sb.Append("<span class=\"sheet-grid-measure\"");
+                    if (gridBeats > 0)
+                        sb.Append(" style=\"min-width:")
+                          .Append((gridBeats * 1.9).ToString("0.##", CultureInfo.InvariantCulture))
+                          .Append("em\"");
+                    sb.Append('>');
+                    measureOpen = true;
+                }
+                continue;
+            }
+            if (seg.Kind == GridSegKind.Tilde)
+            {
+                sb.Append("<span class=\"sheet-grid-fill\">~</span>");
+                continue;
+            }
+            var barred = firstBar >= 0 && i >= firstBar && i <= lastBar;
+            if (barred && ChordTransposer.IsChordToken(seg.Text))
+            {
+                var chord = DisplayChord(seg.Text, transpose, preferFlats, naming)!;
+                if (interactive)
+                {
+                    sb.Append("<button type=\"button\" class=\"ch chord-trigger\" data-chord-token=\"")
+                      .Append(Enc(chord)).Append("\" aria-label=\"Chord diagram for ")
+                      .Append(Enc(chord)).Append("\">").Append(Enc(chord)).Append("</button>");
+                }
+                else
+                {
+                    sb.Append("<span class=\"ch\">").Append(Enc(chord)).Append("</span>");
+                }
+            }
+            else
+            {
+                // only the recognized beat fillers get their own class —
+                // lead-in text and unknown symbols stay plain tokens
+                var cls = barred && (seg.Text is "." or "/" or "%" or "%%")
+                    ? "sheet-grid-fill" : "sheet-grid-token";
+                sb.Append("<span class=\"").Append(cls).Append("\">")
+                  .Append(Enc(seg.Text)).Append("</span>");
+            }
+        }
+        if (measureOpen)
+            sb.Append("</span>");
+        sb.Append("</span></div>");
+    }
+
+    /// <summary>Splits a grid row into whitespace runs, bar segments
+    /// (<c>|</c> <c>|:</c> <c>:|</c> <c>:|:</c> <c>||</c> <c>|.</c> <c>|1</c>
+    /// <c>:|2&gt;</c> …) and word segments — bars detach from attached
+    /// chords at <c>|</c>/<c>:</c> boundaries.</summary>
+    private static List<(string Text, GridSegKind Kind)> TokenizeGrid(string literal)
+    {
+        var segs = new List<(string, GridSegKind)>();
+        var i = 0;
+        while (i < literal.Length)
+        {
+            if (char.IsWhiteSpace(literal[i]))
+            {
+                var j = i;
+                while (j < literal.Length && char.IsWhiteSpace(literal[j])) j++;
+                segs.Add((literal[i..j], GridSegKind.Space));
+                i = j;
+                continue;
+            }
+            var end = i;
+            while (end < literal.Length && !char.IsWhiteSpace(literal[end])) end++;
+            var token = literal[i..end];
+            i = end;
+
+            var start = 0;
+            var p = 0;
+            while (p < token.Length)
+            {
+                // a delimiter starts at '|', or at ':' only directly
+                // before '|' — margin text like "then:" stays a word
+                var isBar = token[p] == '|'
+                    || (token[p] == ':' && p + 1 < token.Length && token[p + 1] == '|');
+                if (!isBar)
+                {
+                    p++;
+                    continue;
+                }
+                if (p > start)
+                    EmitWords(token[start..p], segs);
+                var q = p;
+                if (token[q] == ':') q++; // optional leading colon
+                q++;                      // the pipe
+                if (q < token.Length && token[q] is '|' or ':' or '.')
+                {
+                    q++; // one extra bar char: ||  |:  :|:  |.  :|.
+                }
+                else
+                {
+                    // volta digits with an optional '>' — |1  |12>  :|2>
+                    while (q < token.Length && char.IsAsciiDigit(token[q])) q++;
+                    if (q < token.Length && token[q] == '>') q++;
+                }
+                segs.Add((token[p..q], GridSegKind.Bar));
+                p = q;
+                start = q;
+            }
+            if (start < token.Length)
+                EmitWords(token[start..], segs);
+        }
+        return segs;
+    }
+
+    /// <summary>"~" splits a word into chord atoms (the repeat marker) so
+    /// each valid atom transposes on its own.</summary>
+    private static void EmitWords(string word, List<(string Text, GridSegKind Kind)> segs)
+    {
+        var start = 0;
+        for (var i = 0; i < word.Length; i++)
+        {
+            if (word[i] != '~')
+                continue;
+            if (i > start)
+                segs.Add((word[start..i], GridSegKind.Word));
+            segs.Add(("~", GridSegKind.Tilde));
+            start = i + 1;
+        }
+        if (start < word.Length)
+            segs.Add((word[start..], GridSegKind.Word));
+    }
+
+    // Notation (TAB + chord grids), styled comments, subtitle and image
+    // captions — appended to both the print sheet and the reader page.
+    internal static readonly string NotationCss = $$"""
+        .sheet-subtitle { margin: 0.1rem 0 0; font-size: 0.95rem; font-style: italic; }
+        .sheet-notation {
+            display: block; min-width: 0; max-width: 100%; overflow-x: auto;
+            white-space: pre; touch-action: pan-x pan-y;
+            font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+            font-size: 0.92em; line-height: 1.4;
+        }
+        .sheet-notation span { white-space: pre; }
+        .sheet-grid-token, .sheet-grid-fill { white-space: pre; }
+        .sheet-grid-fill { opacity: 0.7; }
+        .sheet-grid-bar { padding-inline: 0.08em; }
+        .sheet-grid-measure { display: inline-block; min-width: 2.2em; padding-inline: 0.12em; }
+        .sheet-grid .ch { font-weight: 600; font-family: Consolas, monospace; }
+        .sheet-image-caption { font-size: 0.85em; margin-top: 0.15em; }
+        .sheet-line.comment-box .ly { border: 1px solid; border-radius: 3px; padding: 0.1em 0.45em; }
+        .sheet-line.comment-highlight .ly { background: {{AppPalette.CommentHighlight}}; padding: 0.1em 0.3em; }
+        .sheet-line.comment-plain, .sheet-line.comment-plain .ly { font-style: normal; }
+        @media print {
+            .sheet-grid, .sheet-grid .sheet-grid-line { white-space: normal; overflow: visible; }
+            .sheet-tab { font-size: 0.8em; overflow: visible; }
+        }
+        """;
+
+    // Mirrors the print rules in the test-only
+    // tests/ChordDesk.BrowserTests/Fixtures/Web/reader.css — keep in sync.
+    private static readonly string PrintCss = $$"""
+        @page { margin: 16mm; }
+        html, body { margin: 0; padding: 0; background: {{AppPalette.PrintPaper}}; color: {{AppPalette.PrintInk}};
+                     color-scheme: only light;
+                     font-family: 'Segoe UI', 'Open Sans', sans-serif; }
+        .sheet-header { margin-bottom: 0.4rem; }
+        .sheet-title { font-family: Georgia, 'Times New Roman', serif; font-size: 1.6rem;
+                       margin: 0 0 0.15rem; break-after: avoid; }
+        .sheet-artist { margin: 0; font-size: 1rem; color: {{AppPalette.PrintMuted}}; }
+        .sheet-meta { margin: 0.15rem 0 0.7rem; font-size: 0.85rem; color: {{AppPalette.PrintFaint}}; }
+        .sheet-section { margin-bottom: 0.55rem; }
+        .section-title { font-family: Georgia, serif; font-size: 0.95rem; margin: 0.35rem 0 0.1rem;
+                         break-after: avoid; }
+        .sheet-line { display: flex; flex-wrap: wrap; align-items: baseline;
+                      break-inside: avoid; }
+        .sheet-line.spacer { height: 0.7em; }
+        .sheet-line.comment .ly { font-style: italic; }
+        .sheet-line.chord-only { column-gap: 0.36em; }
+        .sheet-line.sheet-image { break-inside: avoid; }
+        .sheet-line.sheet-image img { max-width: 100%; height: auto; }
+        .cu { display: inline-flex; flex-direction: column; justify-content: flex-end;
+              break-inside: avoid; }
+        .ch { font-weight: 600; font-family: Consolas, monospace; white-space: pre; }
+        .ly { white-space: pre; }
+        """;
+
+    // On-screen dark preview only — screen media plus the base
+    // `color-scheme: only light` keeps printed/PDF output on the light rules.
+    private static readonly string DarkPreviewCss = $$"""
+        @media screen {
+            html, body { color-scheme: dark; background: {{AppPalette.PaperDark}}; color: {{AppPalette.InkDark}}; }
+            .sheet-artist, .sheet-meta { color: {{AppPalette.MutedDark}}; }
+            .ch { color: {{AppPalette.AccentDark}}; }
+        }
+        """;
+}

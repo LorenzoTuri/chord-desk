@@ -1,0 +1,519 @@
+/* ChordDesk reader + sheet styles — light, readable chart framed by the dark
+   action row. Also owns the print layout (dark ink on white paper, no chrome).
+   JS DOM contract: reader.js reads .measure for the source sheet, fills
+   .pages with .sheet-page clones — keep .measure padding/font-size identical
+   to .sheet-page and never restyle the cloned children differently. */
+
+.reader-root {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+    position: relative;
+}
+
+/* --- action row: always-visible essentials --- */
+.reader-actions {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.4rem 0.6rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+}
+
+/* Page/song arrows stay a full tap target on every pointer. */
+.action-button.nav-arrow {
+    min-height: 44px;
+    min-width: 44px;
+    font-size: 1rem;
+}
+
+/* --- tools disclosure: optional controls, closed by default --- */
+.reader-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 0.9rem;
+    padding: 0.4rem 0.8rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+}
+
+.tool-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.tool-label {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.tool-note {
+    flex-basis: 100%;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    color: var(--muted);
+}
+
+/* --- chord voicing variants (reader dialog + Tools page) --- */
+.voicing-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.voicing-frets {
+    margin: 0;
+    font-family: var(--head-font, monospace);
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    justify-content: center;
+}
+
+.voicing-frets .page-sub {
+    font-weight: 400;
+    letter-spacing: normal;
+}
+
+.voicing-nav {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+/* --- section ribbon: ordered chips jumping to chart headings --- */
+.reader-sections {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.3rem 0.6rem;
+    overflow-x: auto;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.section-chip {
+    flex: none;
+    min-height: 32px;
+    padding: 0 0.55rem;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--surface-raised);
+    color: var(--text);
+    font-size: 0.82rem;
+    font-family: var(--body-font);
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.section-chip:hover {
+    background: #39414e;
+    border-color: #4f5a6b;
+}
+
+/* --- live overlay: essentials float over the sheet's top-right edge --- */
+.live-overlay {
+    position: absolute;
+    top: 0;
+    right: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.35rem 0.45rem;
+    padding-top: calc(0.35rem + env(safe-area-inset-top, 0px));
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border: 1px solid var(--border);
+    border-top: none;
+    border-right: none;
+    border-radius: 0 0 0 8px;
+}
+
+.live-overlay .action-button {
+    min-height: 40px;
+    min-width: 40px;
+}
+
+@media (pointer: coarse) {
+    .live-overlay .action-button {
+        min-height: 44px;
+        min-width: 44px;
+    }
+}
+
+/* --- status strip --- */
+.reader-status {
+    padding: 0.35rem 0.8rem;
+    font-size: 0.85rem;
+    color: var(--muted);
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+}
+
+.reader-status .sep {
+    margin: 0 0.5rem;
+    opacity: 0.5;
+}
+
+/* --- paged mode --- */
+.pages-viewport {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    outline: none;
+    touch-action: pan-y;
+    background: var(--sheet-surround);
+    color-scheme: light;
+    position: relative;
+}
+
+.pages {
+    display: flex;
+    gap: 16px;
+    height: 100%;
+    padding: 0.75rem;
+    justify-content: center;
+}
+
+.sheet-page {
+    overflow: hidden;
+    background: var(--sheet-bg);
+    color: var(--sheet-ink);
+    color-scheme: light;
+    border: 1px solid var(--sheet-border);
+    border-radius: 6px;
+    padding: 1.25rem 1.5rem;
+    box-shadow: 0 1px 6px rgba(10, 20, 35, 0.25);
+    font-size: calc(1rem * var(--fsize, 1));
+}
+
+.measure {
+    position: absolute;
+    left: -10000px;
+    top: 0;
+    visibility: hidden;
+    padding: 1.25rem 1.5rem;
+    font-size: calc(1rem * var(--fsize, 1));
+}
+
+/* --- continuous mode --- */
+.sheet-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    background: var(--sheet-bg);
+    color: var(--sheet-ink);
+    color-scheme: light;
+    padding: 1.25rem 1.5rem;
+    font-size: calc(1rem * var(--fsize, 1));
+}
+
+/* --- sheet typography (light surface, dark ink) --- */
+.sheet {
+    line-height: 1.5;
+    color: var(--sheet-ink);
+}
+
+/* chart titles/section heads keep the serif voice even though shell
+   headings moved to the Segoe display stack */
+.sheet h1, .sheet h2, .sheet h3 {
+    font-family: var(--head-font);
+}
+
+.sheet-header {
+    margin-bottom: 1rem;
+}
+
+.sheet-title {
+    font-size: 1.6em;
+    margin: 0;
+    color: var(--sheet-ink);
+}
+
+.sheet-artist {
+    margin: 0.2rem 0 0;
+    color: var(--sheet-muted);
+}
+
+.sheet-section {
+    margin-bottom: 1.1em;
+}
+
+.section-title {
+    margin: 0 0 0.4em;
+    font-size: 0.95em;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--sheet-chord);
+    break-after: avoid;
+}
+
+.sheet-line {
+    min-height: 1em;
+    white-space: pre-wrap;
+}
+
+.sheet-line.spacer {
+    min-height: 0.9em;
+}
+
+.sheet-line.comment {
+    font-style: italic;
+    color: var(--sheet-muted);
+}
+
+.sheet-line.sheet-image {
+    white-space: normal;
+    break-inside: avoid;
+}
+
+.sheet-line.sheet-image img {
+    display: block;
+    height: auto;
+    max-width: 100%;
+    max-height: min(40vh, 360px);
+    object-fit: contain;
+}
+
+.cu {
+    display: inline-flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    vertical-align: bottom;
+    white-space: pre-wrap;
+}
+
+.cu .ch {
+    font-weight: 700;
+    color: var(--sheet-chord);
+    line-height: 1.15;
+    min-height: 1.15em;
+    white-space: pre;
+}
+
+.cu .ly {
+    line-height: 1.5;
+}
+
+/* Interactive chords: a button styled exactly like the plain .ch span so
+   measure and clones keep identical metrics. */
+.chord-trigger {
+    appearance: none;
+    -webkit-appearance: none;
+    background: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    line-height: inherit;
+    color: inherit;
+    white-space: pre;
+    text-align: start;
+    cursor: pointer;
+    border-radius: 3px;
+}
+
+.chord-trigger:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.chord-trigger:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+}
+
+/* Chord diagram dialog (outside .measure and the cloned chart). */
+.chord-dialog {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-raised);
+    color: var(--text);
+    color-scheme: dark;
+    padding: 0.8rem 1rem 1rem;
+    max-width: min(92vw, 22rem);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.chord-dialog::backdrop {
+    background: rgba(10, 14, 20, 0.55);
+}
+
+.chord-dialog-head {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.4rem;
+}
+
+.chord-dialog-head .chord-dialog-name {
+    font-size: 1.05rem;
+}
+
+.chord-dialog-head .action-button {
+    margin-left: auto;
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0 0.4rem;
+}
+
+.chord-diagram {
+    display: block;
+    margin: 0.2rem auto;
+    color: var(--text);
+}
+
+.chord-diagram .dg-marker,
+.chord-diagram .dg-string,
+.chord-diagram .dg-fret {
+    fill: var(--text);
+    font: 600 9px var(--body-font, 'Segoe UI', sans-serif);
+}
+
+.chord-diagram .dg-string,
+.chord-diagram .dg-fret {
+    fill: var(--muted);
+    font-weight: 400;
+}
+
+.chord-dialog .page-sub {
+    display: block;
+    margin: 0.3rem 0;
+    font-size: 0.75rem;
+}
+
+/* Chord-only lines render discrete chord chips: a fixed rhythm gap and a
+   faint blue leading edge keep them readable when the source had no spacing.
+   Units carry no .ly placeholder — the gap supplies the separation. */
+.sheet-line.chord-only {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 0.36em;
+}
+
+.sheet-line.chord-only .cu {
+    padding: 0 0.22em;
+    border-left: 2px solid color-mix(in srgb, var(--sheet-chord-alt) 30%, transparent);
+    border-radius: 2px;
+}
+
+.sheet-line.chord-only .cu .ch {
+    color: var(--sheet-chord-alt);
+}
+
+/* --- dedicated print view --- */
+.print-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    background: var(--sheet-bg);
+    color-scheme: light;
+}
+
+.sheet.print {
+    max-width: 52rem;
+    margin: 0 auto;
+    padding: 2rem;
+    background: var(--sheet-bg);
+}
+
+.sheet-meta {
+    margin: 0.15rem 0 0;
+    font-size: 0.85rem;
+    color: var(--sheet-muted);
+}
+
+/* --- print: white paper, dark ink, no app chrome, sheet once --- */
+@media print {
+    @page {
+        margin: 16mm;
+    }
+
+    html, body, #app, .app-shell, .app-body, .reader-root, .print-wrap {
+        height: auto !important;
+        overflow: visible !important;
+        background: #fff !important;
+        color: #000 !important;
+    }
+
+    .app-shell {
+        display: block !important;
+    }
+
+    .navigation-pane, .top-bar, .status-bar-safe-area, .reader-actions,
+    .reader-tools, .reader-status, .reader-sections, .live-overlay,
+    .editor-toolbar, .print-toolbar, .chord-dialog,
+    .library-toolbar, .library-filters, .notice, .action-status {
+        display: none !important;
+    }
+
+    .sheet-page, .sheet-scroll, .print-wrap {
+        overflow: visible;
+        box-shadow: none;
+        border: none;
+        background: #fff;
+    }
+
+    .sheet, .sheet.print {
+        max-width: none;
+        padding: 0;
+        background: #fff;
+        color: #000;
+    }
+
+    /* chord chips stay spaced in print but lose the decorative edge */
+    .sheet-line.chord-only .cu {
+        border: none;
+        padding: 0;
+    }
+
+    .sheet .cu, .sheet .sheet-line {
+        break-inside: avoid;
+        page-break-inside: avoid;
+    }
+
+    .sheet .section-title, .sheet .sheet-title {
+        break-after: avoid;
+        page-break-after: avoid;
+    }
+
+    .sheet .ch, .sheet .section-title {
+        color: #000;
+    }
+
+    .sheet .sheet-artist, .sheet .sheet-meta, .sheet .sheet-line.comment {
+        color: #333;
+    }
+}
+
+@media (pointer: coarse) {
+    .action-button.nav-arrow {
+        min-height: 48px;
+        min-width: 48px;
+    }
+}

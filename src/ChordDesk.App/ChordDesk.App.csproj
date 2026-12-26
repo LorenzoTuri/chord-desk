@@ -1,0 +1,91 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Windows and Android only.
+         Set -p:ChordDeskIncludeAndroid=false to build the Windows host on a
+         machine without the Android workload installed. -->
+    <ChordDeskIncludeAndroid Condition="'$(ChordDeskIncludeAndroid)' == ''">true</ChordDeskIncludeAndroid>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">net11.0-windows10.0.19041.0</TargetFrameworks>
+    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('windows'))"></TargetFrameworks>
+    <TargetFrameworks Condition="'$(ChordDeskIncludeAndroid)' == 'true'">$(TargetFrameworks);net11.0-android</TargetFrameworks>
+
+    <OutputType>Exe</OutputType>
+    <RootNamespace>ChordDesk.App</RootNamespace>
+    <UseMaui>true</UseMaui>
+    <SingleProject>true</SingleProject>
+    <!-- Disable MAUI CSS handling so Blazor can handle it -->
+    <EnableDefaultCssItems>false</EnableDefaultCssItems>
+
+    <!-- Display name -->
+    <ApplicationTitle>ChordDesk</ApplicationTitle>
+
+    <!-- App Identifier -->
+    <ApplicationId>com.chorddesk.app</ApplicationId>
+
+    <!-- Versions -->
+    <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+    <ApplicationVersion>1</ApplicationVersion>
+
+    <!-- To develop, package, and publish an app to the Microsoft Store, see: https://aka.ms/MauiTemplateUnpackaged -->
+    <WindowsPackageType>None</WindowsPackageType>
+
+    <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">29.0</SupportedOSPlatformVersion>
+    <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</SupportedOSPlatformVersion>
+    <TargetPlatformMinVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</TargetPlatformMinVersion>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0-android' And '$(Configuration)' == 'Debug'">
+    <!-- Include managed assemblies so the debug APK can be installed without IDE deployment. -->
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0-android' And '$(Configuration)' == 'Release'">
+    <!-- ChordDesk ships as a sideloaded APK, never a Play bundle — make
+         Release/Archive produce .apk instead of the .aab default. A
+         command-line -p:AndroidPackageFormats=aab can still override. -->
+    <AndroidPackageFormats>apk</AndroidPackageFormats>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- App Icon -->
+    <MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appiconfg.svg" Color="#202329" />
+
+    <!-- Splash Screen -->
+    <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#202329" BaseSize="128,128" />
+
+    <!-- Images -->
+    <MauiImage Include="Resources\Images\*" />
+
+    <!-- Custom Fonts -->
+    <MauiFont Include="Resources\Fonts\*" />
+
+    <!-- Raw Assets (also remove the "Resources\Raw" prefix) -->
+    <MauiAsset Include="Resources\Raw\**" LogicalName="%(RecursiveDir)%(Filename)%(Extension)" />
+
+    <!-- Production reader engine reused verbatim by the native preview's
+         chart WebView — one source of truth for pagination logic. -->
+    <EmbeddedResource Include="Native\Sheets\reader.js" LogicalName="ChordDesk.Reader.js" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Maui.Controls" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Debug" />
+    <PackageReference Include="Google.Apis.Auth" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'" />
+    <PackageReference Include="Xamarin.GooglePlayServices.Auth" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+    <!-- Pull the Ktx packages up to the resolved AndroidX base versions so
+         the transitive graph has no NU1608 constraint conflicts. -->
+    <PackageReference Include="Xamarin.AndroidX.Fragment.Ktx" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+    <PackageReference Include="Xamarin.AndroidX.Collection.Ktx" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ChordDesk.Core\ChordDesk.Core.csproj" />
+    <ProjectReference Include="..\ChordDesk.Importers.AccordiESpartiti\ChordDesk.Importers.AccordiESpartiti.csproj" />
+    <ProjectReference Include="..\ChordDesk.Importers.Web\ChordDesk.Importers.Web.csproj" />
+    <ProjectReference Include="..\ChordDesk.Storage.FileSystem\ChordDesk.Storage.FileSystem.csproj" />
+    <ProjectReference Include="..\ChordDesk.Metadata.MusicBrainz\ChordDesk.Metadata.MusicBrainz.csproj" />
+    <ProjectReference Include="..\ChordDesk.Sync.FileSystem\ChordDesk.Sync.FileSystem.csproj" />
+    <ProjectReference Include="..\ChordDesk.Sync.GoogleDrive\ChordDesk.Sync.GoogleDrive.csproj" />
+  </ItemGroup>
+
+</Project>

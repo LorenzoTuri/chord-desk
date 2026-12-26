@@ -1,0 +1,45 @@
+/* ChordDesk design tokens — Windows 11 slate shell around a light,
+   paper-like chord sheet. Shared by every page and the browser-test host. */
+
+:root {
+    /* app chrome (dark neutral slate) */
+    --app-bg: #202329;
+    --surface: #272b33;
+    --surface-raised: #303640;
+    --border: #424a57;
+    --text: #f1f4f8;
+    --muted: #b9c3d2;
+    --accent: #8bb9ff;
+    --accent-strong: #aacbff;
+    --accent-ink: #102544;
+    --focus: #a7ccff;
+
+    /* chord sheet (light, high-contrast for stage/paper reading) */
+    --sheet-bg: #fcfdff;
+    --sheet-ink: #142338;
+    --sheet-muted: #465b73;
+    --sheet-chord: #205a9a;
+    --sheet-chord-alt: #136a77;
+    --sheet-border: #bfcddd;
+    --sheet-surround: #dbe5f0;
+
+    /* semantic states — readable on the dark shell */
+    --notice-bg: #26323f;
+    --notice-border: #3f5468;
+    --warn-bg: #3a321c;
+    --warn-border: #8a7830;
+    --warn-text: #f0d98c;
+    --danger: #9a463d;
+    --danger-strong: #b0564a;
+    --danger-text: #ffffff;
+
+    /* type + chrome plumbing — shell fonts are kept apart from the chart's
+       serif --head-font so reader/print typography stays stable */
+    --body-font: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'Open Sans', sans-serif;
+    --shell-head-font: 'Segoe UI Variable Display', 'Segoe UI Variable', 'Segoe UI', sans-serif;
+    --head-font: Georgia, 'Times New Roman', serif;
+    --mono-font: Consolas, 'Courier New', monospace;
+    --maui-status-bar-safe-area-background: var(--app-bg);
+
+    color-scheme: dark;
+}

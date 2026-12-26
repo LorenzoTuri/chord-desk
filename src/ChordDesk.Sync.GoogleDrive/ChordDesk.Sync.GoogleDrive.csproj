@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ChordDesk.Tests" />
+    <ProjectReference Include="..\ChordDesk.Core\ChordDesk.Core.csproj" />
+  </ItemGroup>
+
+</Project>

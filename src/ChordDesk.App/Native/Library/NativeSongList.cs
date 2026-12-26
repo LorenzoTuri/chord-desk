@@ -1,0 +1,84 @@
+using ChordDesk.Core.Songs;
+
+namespace ChordDesk.App.Native.Library;
+
+/// <summary>
+/// Shared native song list: a <see cref="CollectionView"/> over
+/// <see cref="SongSummary"/> cards (title + artist via safe Bindings).
+/// Normal mode keeps single selection — tapping a row raises
+/// <see cref="SongOpened"/> with the song id and selection resets so the same
+/// row can be tapped again. In action mode (a row-action label, e.g. "Add")
+/// each row carries an explicit button bound to its song and selection is
+/// disabled, so the event fires exactly once per click.
+/// </summary>
+public sealed class NativeSongList : ContentView
+{
+    private readonly CollectionView _view;
+
+    /// <summary>Raised with the tapped/added song's id.</summary>
+    public event Action<Guid>? SongOpened;
+
+    public NativeSongList(string? rowAction = null)
+    {
+        _view = new CollectionView
+        {
+            SelectionMode = rowAction is null ? SelectionMode.Single : SelectionMode.None,
+            ItemTemplate = new DataTemplate(() => CreateRow(rowAction)),
+            EmptyView = new Label
+            {
+                Text = "The library is empty.",
+                HorizontalTextAlignment = TextAlignment.Center,
+                Margin = new Thickness(0, 24),
+            },
+        };
+        _view.SelectionChanged += OnSelectionChanged;
+        Content = _view;
+    }
+
+    /// <summary>Replaces the displayed songs.</summary>
+    public void SetSongs(IReadOnlyList<SongSummary> songs) => _view.ItemsSource = songs;
+
+    private void OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (e.CurrentSelection.FirstOrDefault() is not SongSummary song)
+            return;
+
+        _view.SelectedItem = null; // reset before invoking so a re-tap still fires
+        SongOpened?.Invoke(song.Id);
+    }
+
+    private View CreateRow(string? action)
+    {
+        // the margin lives on the cell, not the card, so the whole item —
+        // padding included — belongs to the CollectionView selection target
+        var row = new NativeListRow(action is null ? null : ActionButton(action))
+        {
+            Margin = new Thickness(0),
+        };
+        row.SetBinding(NativeListRow.TitleProperty, nameof(SongSummary.Title));
+        row.SetBinding(NativeListRow.SubtitleProperty, nameof(SongSummary.Artist));
+        var cell = new Grid { Padding = new Thickness(10, 4) };
+        cell.SetBinding(SemanticProperties.DescriptionProperty, new Binding(nameof(SongSummary.Title),
+            stringFormat: action is null ? "Open {0}" : $"{{0}} — {action}"));
+        cell.Children.Add(row);
+        return cell;
+
+        Button ActionButton(string text)
+        {
+            var button = new Button
+            {
+                Text = text,
+                FontSize = 13,
+                HeightRequest = 32,
+                Padding = new Thickness(12, 0),
+                VerticalOptions = LayoutOptions.Center,
+            };
+            button.Clicked += (s, _) =>
+            {
+                if (((Button)s!).BindingContext is SongSummary song)
+                    SongOpened?.Invoke(song.Id);
+            };
+            return button;
+        }
+    }
+}

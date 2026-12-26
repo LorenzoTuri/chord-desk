@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ChordDesk.App/ChordDesk.App.csproj" />
+    <Project Path="src/ChordDesk.Core/ChordDesk.Core.csproj" />
+    <Project Path="src/ChordDesk.Importers.AccordiESpartiti/ChordDesk.Importers.AccordiESpartiti.csproj" />
+    <Project Path="src/ChordDesk.Importers.Web/ChordDesk.Importers.Web.csproj" />
+    <Project Path="src/ChordDesk.Metadata.MusicBrainz/ChordDesk.Metadata.MusicBrainz.csproj" />
+    <Project Path="src/ChordDesk.Storage.FileSystem/ChordDesk.Storage.FileSystem.csproj" />
+    <Project Path="src/ChordDesk.Sync.FileSystem/ChordDesk.Sync.FileSystem.csproj" />
+    <Project Path="src/ChordDesk.Sync.GoogleDrive/ChordDesk.Sync.GoogleDrive.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ChordDesk.BrowserTests/ChordDesk.BrowserTests.csproj" />
+    <Project Path="tests/ChordDesk.Tests/ChordDesk.Tests.csproj" />
+  </Folder>
+</Solution>

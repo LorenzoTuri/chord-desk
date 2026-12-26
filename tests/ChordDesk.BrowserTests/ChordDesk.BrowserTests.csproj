@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Microsoft.Playwright" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ChordDesk.Core\ChordDesk.Core.csproj" />
+  </ItemGroup>
+
+  <!-- Pure-source links so browser tests render the *real* native reader
+       HTML (RenderSheet + ReaderEngine) instead of mirrored fixtures. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\ChordDesk.App\Features\Sheets\SheetModel.cs" Link="NativeLinked\SheetModel.cs" />
+    <Compile Include="..\..\src\ChordDesk.App\Features\Sheets\SheetParser.cs" Link="NativeLinked\SheetParser.cs" />
+    <Compile Include="..\..\src\ChordDesk.App\Features\Printing\PrintRequest.cs" Link="NativeLinked\PrintRequest.cs" />
+    <Compile Include="..\..\src\ChordDesk.App\Features\Printing\PrintHtmlBuilder.cs" Link="NativeLinked\PrintHtmlBuilder.cs" />
+    <Compile Include="..\..\src\ChordDesk.App\Native\Sheets\ReaderEngine.cs" Link="NativeLinked\ReaderEngine.cs" />
+    <Compile Include="..\..\src\ChordDesk.App\Features\Settings\AppPalette.cs" Link="NativeLinked\AppPalette.cs" />
+    <EmbeddedResource Include="..\..\src\ChordDesk.App\Native\Sheets\reader.js" LogicalName="ChordDesk.Reader.js" />
+  </ItemGroup>
+
+  <!-- Test-only HTML/CSS/JS fixtures — copied next to the test assembly,
+       never part of the shipped app. -->
+  <ItemGroup>
+    <None Update="Fixtures\Web\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy — ChordDesk</title>
+<meta name="description" content="How ChordDesk and this website handle your data: local-first library, optional imports, MusicBrainz lookups, and the optional Google Drive connection check.">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><div class="inner">
+  <a class="brand" href="/"><img class="brand-mark" src="/logo.svg" width="40" height="40" alt="" />ChordDesk</a>
+  <nav class="site-nav" aria-label="Site">
+    <a href="/">Home</a>
+    <a href="/privacy" aria-current="page">Privacy</a>
+    <a href="/terms">Terms</a>
+  </nav>
+</div></header>
+
+<main id="main">
+  <h1>Privacy</h1>
+  <p class="lede">ChordDesk is local-first: your charts, setlists, and settings live on your device. This page describes the few places a network connection is involved — every one of them optional and only when you ask for it.</p>
+
+  <h2>What stays on your device</h2>
+  <ul>
+    <li>Your sheet library: ChordPro charts, setlists, their metadata, and chart images stored as ordinary files on your device.</li>
+    <li>Reader and app settings, saved locally by the app; some settings may live outside the library folder.</li>
+    <li>There is no ChordDesk account system. If you choose to connect to Drive, you sign in through Google, not through a ChordDesk sign-in form.</li>
+  </ul>
+  <p>Restoring a library from a ZIP backup replaces the active library with the archive's contents; nothing leaves your device when you do it.</p>
+  <p>No charts, setlists, or library content ever pass through this website or its Worker.</p>
+
+  <h2>Optional network features</h2>
+  <p>Every feature below connects only when you explicitly use it.</p>
+
+  <h3>Importing a sheet from a site</h3>
+  <p>When you ask the app to import a chart from a supported website — including when you search a site's charts — the app requests that page directly from your device. The site sees the request the same way your browser would; ChordDesk adds no accounts or identifiers.</p>
+
+  <h3>Metadata lookup</h3>
+  <p>The app can look up song and artist details from <a href="https://musicbrainz.org/">MusicBrainz</a>, an open music encyclopedia. A lookup sends the song or artist text you are searching for to the public MusicBrainz API.</p>
+
+  <h3>Google Drive connection and folder setup (test builds)</h3>
+  <p>Current test builds include optional Google Drive setup in Sync on Windows and Android. It signs you in with Google and requests the <code>drive.file</code> scope only — access limited to files the app created or that you explicitly authorize. Setup can read:</p>
+  <ul>
+    <li>your Google account display name,</li>
+    <li>your Drive account identifier,</li>
+    <li>the names, IDs, and parent relationships of folders ChordDesk can access, and</li>
+    <li>the ID, revision, and size of a visible <code>ChordDesk.zip</code> when you check for it.</li>
+  </ul>
+  <p>You can grant access to another folder in Google Picker. When you choose to link a folder, ChordDesk saves your library's local path and the Drive account and folder IDs on this device. You can unlink the folder without changing anything in Drive. If you explicitly choose to create a sync folder, ChordDesk creates it in your Drive and reserves an ID for the first backup.</p>
+  <p>If you confirm the first upload, ChordDesk exports your library (including charts, setlists, chart images, and metadata) as a ZIP and sends it directly from your device to Google Drive. It does not pass through this website. These test builds do not replace or download an existing ZIP and do not run sync in the background. ChordDesk does not save sign-in secrets or tokens from these operations.</p>
+
+  <h3>The OAuth relay on this site (Windows)</h3>
+  <p>On Windows, the Google consent screen opens in your browser, and a small relay route on this Worker (<code>/oauth/*</code>) passes the authorization result between Google and the app on your machine. The relay briefly handles the authorization code, resulting access token, and, when you use Google Picker, the selected folder ID. It does not store them, request a refresh token, or write them to logs. It does not handle the library contents. On Android, sign-in and folder selection go directly between your device and Google; the relay is not involved.</p>
+
+  <h2>This website's hosting</h2>
+  <p>These pages are static files served through Cloudflare. Like most hosting providers, Cloudflare processes ordinary request metadata (such as IP addresses and request times) to deliver pages and protect the service. The Worker keeps no application database of yours, and this site runs no analytics or advertising and sets no cookies.</p>
+
+  <h2>Revoking the Drive connection</h2>
+  <ul>
+    <li>Remove ChordDesk's access any time in your <a href="https://myaccount.google.com/permissions">Google account permissions</a>.</li>
+    <li>You can manually remove any folders or library ZIPs ChordDesk created in Drive.</li>
+  </ul>
+
+  <h2>Google API Services Limited Use</h2>
+  <p>ChordDesk's use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements: Drive access is used solely to provide the connection check and backup features you request; the information is not used for advertising, is not sold, and is not transferred to third parties for unrelated purposes.</p>
+
+  <h2>Questions and changes</h2>
+  <p>A maintainer contact for privacy questions will be published here before the app ships outside test builds. Changes to this notice are tracked in the project's source repository alongside the site.</p>
+</main>
+
+<footer class="site-footer"><div class="inner">
+  <span>ChordDesk</span>
+  <nav aria-label="Legal">
+    <a href="/">Home</a>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+  </nav>
+</div></footer>
+</body>
+</html>

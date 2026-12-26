@@ -1,0 +1,163 @@
+/* ChordDesk studio layer — branding, Fluent page headings, onboarding.
+   Loaded after app.css (shared chrome) and before reader.css. */
+
+/* --- wordmark (navigation pane header) --- */
+.wordmark {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    padding: 0.7rem 0.8rem;
+    text-decoration: none;
+    color: var(--text);
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+}
+
+.wordmark img {
+    width: 30px;
+    height: 30px;
+    display: block;
+    flex: none;
+    border-radius: 6px;
+}
+
+.wordmark:hover .app-name {
+    color: var(--focus);
+}
+
+/* --- branded boot state (index.html #app placeholder) --- */
+.app-loading {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    color: var(--muted);
+}
+
+.app-loading img {
+    border-radius: 12px;
+}
+
+.app-loading-name {
+    font-family: var(--shell-head-font);
+    font-size: 1.4rem;
+    font-weight: 600;
+    color: var(--text);
+    margin: 0.4rem 0 0;
+}
+
+.app-loading-hint {
+    margin: 0;
+    font-size: 0.9rem;
+}
+
+/* --- shared Fluent page heading --- */
+.page-heading {
+    margin-bottom: 1.1rem;
+}
+
+.page-heading .eyebrow {
+    margin: 0 0 0.15rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--accent);
+}
+
+.page-heading h1 {
+    margin: 0;
+    font-size: 1.55rem;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.page-heading .page-sub {
+    margin: 0.3rem 0 0;
+    color: var(--muted);
+    font-size: 0.92rem;
+    overflow-wrap: break-word;
+}
+
+/* --- workspace: readable measure, left-aligned Fluent column --- */
+.page-pad .workspace {
+    width: 100%;
+    max-width: 70rem;
+}
+
+/* Library rows carry catalog/playing columns — they get the full width. */
+.page-pad .workspace.library-workspace {
+    max-width: none;
+}
+
+/* --- empty-library panel: slate tile + calm two-column content --- */
+.library-hero {
+    display: flex;
+    align-items: flex-start;
+    gap: 1.4rem;
+    padding: 1.3rem 1.4rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.hero-art {
+    flex: none;
+    width: 7.5rem;
+    min-height: 7.5rem;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.hero-art img {
+    width: 64px;
+    height: 64px;
+    border-radius: 13px;
+}
+
+.hero-copy {
+    min-width: 0;
+}
+
+.hero-copy h2 {
+    margin: 0 0 0.35rem;
+    font-size: 1.2rem;
+    font-weight: 600;
+}
+
+.hero-copy p {
+    margin: 0 0 0.8rem;
+    color: var(--muted);
+    font-size: 0.92rem;
+    overflow-wrap: break-word;
+}
+
+.hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+}
+
+@media (min-width: 640px) {
+    .hero-art {
+        display: flex;
+    }
+}
+
+/* --- one soft reveal, skipped when reduced motion is preferred --- */
+@media (prefers-reduced-motion: no-preference) {
+    .page-heading, .library-hero {
+        animation: studio-rise 160ms ease-out both;
+    }
+
+    @keyframes studio-rise {
+        from { opacity: 0; transform: translateY(4px); }
+        to { opacity: 1; transform: none; }
+    }
+}

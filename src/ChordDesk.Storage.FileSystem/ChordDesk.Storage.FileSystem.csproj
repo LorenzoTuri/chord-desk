@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <!-- DI.Abstractions is pinned centrally per the module contract; the
+         framework also carries it, so hush NU1510 only. -->
+    <NoWarn>$(NoWarn);NU1510</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ChordDesk.Sync.FileSystem" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <ProjectReference Include="..\ChordDesk.Core\ChordDesk.Core.csproj" />
+  </ItemGroup>
+
+</Project>

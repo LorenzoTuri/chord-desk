@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ChordDesk.Core\ChordDesk.Core.csproj" />
+    <ProjectReference Include="..\..\src\ChordDesk.Importers.AccordiESpartiti\ChordDesk.Importers.AccordiESpartiti.csproj" />
+    <ProjectReference Include="..\..\src\ChordDesk.Importers.Web\ChordDesk.Importers.Web.csproj" />
+    <ProjectReference Include="..\..\src\ChordDesk.Storage.FileSystem\ChordDesk.Storage.FileSystem.csproj" />
+    <ProjectReference Include="..\..\src\ChordDesk.Metadata.MusicBrainz\ChordDesk.Metadata.MusicBrainz.csproj" />
+    <ProjectReference Include="..\..\src\ChordDesk.Sync.FileSystem\ChordDesk.Sync.FileSystem.csproj" />
+    <ProjectReference Include="..\..\src\ChordDesk.Sync.GoogleDrive\ChordDesk.Sync.GoogleDrive.csproj" />
+  </ItemGroup>
+
+</Project>
