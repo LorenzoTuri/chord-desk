@@ -168,12 +168,12 @@ public sealed class FolderExchangeMonitor
         {
             var plan = await _session.PreviewFolderExchangeAsync(parent, cts.Token);
             cts.Token.ThrowIfCancellationRequested(); // a late cancel must not publish
-            var adds = plan.Entries.Count(e => e.Direction != FolderExchangeDirection.Conflict);
-            var conflicts = plan.Entries.Count - adds;
+            var changes = plan.Entries.Count(e => e.Direction != FolderExchangeDirection.Conflict);
+            var conflicts = plan.Entries.Count - changes;
             // the plan itself is dropped — only the counts survive
-            status = adds == 0 && conflicts == 0
+            status = changes == 0 && conflicts == 0
                 ? "Automatic check: nothing new to exchange."
-                : $"Automatic check: {adds} item(s) to add and {conflicts} conflict(s). Use Preview exchange to review.";
+                : $"Automatic check: {changes} change(s) and {conflicts} conflict(s). Use Preview exchange to review.";
         }
         catch (OperationCanceledException)
         {

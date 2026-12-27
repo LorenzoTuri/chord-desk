@@ -92,6 +92,27 @@ public static partial class ChordTransposer
         return result;
     }
 
+    /// <summary>
+    /// Display-only chord simplification: any recognizable chord collapses to
+    /// its bare root (+ accidental + "m" for minor-family qualities). The
+    /// source spelling is kept — Italian roots and written accidentals ride
+    /// through unchanged. Not a chord → the token returns untouched. "M"
+    /// (major) never becomes "m"; dim/ø/half-dim count as minor-family.
+    /// </summary>
+    public static string Simplify(string token)
+    {
+        if (!IsChordToken(token))
+            return token;
+        var match = Chord().Match(token);
+        var q = match.Groups["quality"].Value;
+        var minor = q.StartsWith("min", StringComparison.OrdinalIgnoreCase)
+            || (q.StartsWith('m') && !q.StartsWith("maj", StringComparison.OrdinalIgnoreCase))
+            || q.StartsWith("dim", StringComparison.OrdinalIgnoreCase)
+            || q.StartsWith('°')
+            || q.StartsWith('ø');
+        return match.Groups["root"].Value + match.Groups["acc"].Value + (minor ? "m" : "");
+    }
+
     /// <summary>Direction of the written accidental, when there is one —
     /// keeps "Bb" flat and "F#" sharp across a naming switch.</summary>
     private static bool? SourcePrefersFlats(string accidental) => accidental switch

@@ -27,6 +27,30 @@ internal static class NativeActionButtons
         Color.FromArgb(AppPalette.DangerBackgroundLight), Color.FromArgb(AppPalette.DangerBackgroundDark),
         Color.FromArgb(AppPalette.DangerTextLight), Color.FromArgb(AppPalette.DangerTextDark));
 
+    public static Button Edit() => Create(
+        "Edit", "action_edit.png",
+        Color.FromArgb(AppPalette.ActionBackgroundLight), Color.FromArgb(AppPalette.ActionBackgroundDark),
+        Color.FromArgb(AppPalette.ActionTextLight), Color.FromArgb(AppPalette.ActionTextDark));
+
+    /// <summary>Neutral surface — Print is a routine action, not an accent.</summary>
+    public static Button Print() => Create(
+        "Print", "action_print.png",
+        Color.FromArgb(AppPalette.ListRestLight), Color.FromArgb(AppPalette.ListRestDark),
+        Color.FromArgb(AppPalette.InkLight), Color.FromArgb(AppPalette.InkDark));
+
+    /// <summary>44×44 icon-only row action — the semantics description and
+    /// tooltip carry the name the hidden label would have.</summary>
+    public static Button IconOnly(Button button, string name)
+    {
+        button.Text = null;
+        button.Padding = new Thickness(6, 0);
+        button.WidthRequest = 44;
+        button.MinimumHeightRequest = 44;
+        SemanticProperties.SetDescription(button, name);
+        ToolTipProperties.SetText(button, name);
+        return button;
+    }
+
     /// <summary>
     /// Icon + label button with per-theme background/text pairs.
     /// <paramref name="icon"/> is a generated MauiImage name (the
@@ -46,6 +70,7 @@ internal static class NativeActionButtons
             ImageSource = ImageSource.FromFile(icon),
             ContentLayout = new Button.ButtonContentLayout(
                 Button.ButtonContentLayout.ImagePosition.Left, 6),
+            CornerRadius = 7,
         };
         button.SetAppThemeColor(VisualElement.BackgroundColorProperty, lightBackground, darkBackground);
         button.SetAppThemeColor(Button.TextColorProperty, lightText, darkText);

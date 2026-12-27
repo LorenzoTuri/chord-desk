@@ -155,7 +155,7 @@ public class LibraryImageTests
     }
 
     [Fact]
-    public async Task Deleting_a_chart_leaves_its_pngs_alone()
+    public async Task Deleting_a_chart_takes_its_exclusive_png_along()
     {
         using var lib = new TempLibrary();
         var png = TinyPng(2, 2);
@@ -165,7 +165,10 @@ public class LibraryImageTests
 
         await lib.Repo.DeleteSongAsync(saved);
 
-        // images can be shared between charts — deletion never collects them
-        Assert.True(File.Exists(Path.Combine(lib.Repo.SongsPath, "kept.png")));
+        // an exclusive image is a companion of the deleted chart — it moves
+        // into the same Trash group for recovery, never deleted outright
+        Assert.False(File.Exists(Path.Combine(lib.Repo.SongsPath, "kept.png")));
+        var group = Assert.Single(Directory.GetDirectories(lib.Repo.TrashPath));
+        Assert.Equal(png, File.ReadAllBytes(Path.Combine(group, "kept.png")));
     }
 }

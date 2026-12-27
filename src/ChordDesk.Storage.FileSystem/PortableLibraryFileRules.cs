@@ -1,3 +1,5 @@
+using System.Text;
+using ChordDesk.Core.Songs;
 using ChordDesk.Core.Sync;
 
 namespace ChordDesk.Storage.FileSystem;
@@ -43,7 +45,50 @@ internal static class PortableLibraryFileRules
             throw new InvalidDataException($"File name '{fullName}' uses a reserved device name.");
     }
 
-    /// <summary>Per-file size cap: sidecars are much smaller than sheets.</summary>
+    /// <summary>Per-file size cap: sidecars and tombstones are much smaller
+    /// than sheets; audio attachments get their own bound.</summary>
     internal static long EntryByteLimit(string name) =>
-        LibraryFileLayout.IsMetadataName(name) ? SyncItemMetadataCodec.MaxBytes : MaxSheetBytes;
+        LibraryFileLayout.IsMetadataName(name)
+            ? SyncItemMetadataCodec.MaxBytes
+            : LibraryFileLayout.IsDeletionName(name)
+                ? SongDeletionCodec.MaxBytes
+                : name.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase)
+                    ? SongAudioReference.MaxBytes
+                    : MaxSheetBytes;
+
+    /// <summary>
+    /// The audio attachment names referenced across the given chart files —
+    /// each path is opened bounded (chart size cap), UTF-8-decoded and parsed
+    /// by the real ChordPro codec; unreadable or unparseable charts contribute
+    /// nothing. The caller guarantees the paths are plain files inside the
+    /// library (reparse checks happen before this runs) — this helper only
+    /// reads, never follows redirects itself.
+    /// </summary>
+    internal static HashSet<string> FindReferencedAudioFiles(IEnumerable<string> songPaths, CancellationToken cancellationToken)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        foreach (var path in songPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SongDocument? document = null;
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length > MaxSheetBytes)
+                    continue;
+                document = ChordProCodec.Parse(
+                    utf8.GetString(File.ReadAllBytes(path)), Path.GetFileName(path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException
+                or InvalidDataException or DecoderFallbackException)
+            {
+                continue;
+            }
+            foreach (var name in SongAudioReference.ReferencedFiles(document!.Metadata))
+                names.Add(name);
+        }
+        return names;
+    }
 }

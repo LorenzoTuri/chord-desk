@@ -464,15 +464,17 @@ public sealed class FileLibraryRepository : ILibraryStorage
                     "Initial song metadata must describe a new chart with the same id.",
                     nameof(initialMetadata));
 
-            // Referenced PNG attachments land before the sidecar+chart
+            // Referenced PNG + MP3 attachments land before the sidecar+chart
             // unit — create-only so nothing preexisting is overwritten;
             // anything written here is removed again if a later write fails.
             var createdCompanions = new List<string>();
             try
             {
                 WriteImageAttachments(document, attachments, createdCompanions);
+                WriteAudioAttachments(document, attachments, createdCompanions);
                 SaveItemWithSidecar(target, bytes, overwrite,
-                    SyncItemKind.Song, document.Id, initialMetadata);
+                    SyncItemKind.Song, document.Id, initialMetadata,
+                    SongResources.ReferencedFiles(document));
             }
             catch
             {
@@ -521,7 +523,110 @@ public sealed class FileLibraryRepository : ILibraryStorage
     }
 
     /// <summary>
-    /// Bytes for every referenced image that exists on disk and passes the
+    /// Writes the pending MP3 attachments the document's metadata actually
+    /// references. Only generated leaf names with a usable MP3 payload are
+    /// considered; an already-present file must carry the EXACT same bytes —
+    /// anything else refuses the save, because audio is never silently
+    /// substituted. Old audio a chart no longer references is left on disk
+    /// deliberately (deleted charts keep theirs too — local recovery).
+    /// </summary>
+    private void WriteAudioAttachments(SongDocument document, IReadOnlyDictionary<string, byte[]>? attachments, List<string> created)
+    {
+        if (attachments is not { Count: > 0 })
+            return;
+
+        var referenced = SongAudioReference.ReferencedFiles(document.Metadata);
+        if (referenced.Count == 0)
+            return;
+        var wanted = new HashSet<string>(referenced, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (name, mp3) in attachments)
+        {
+            if (!wanted.Contains(name)
+                || !SongAudioReference.IsSafeFileName(name)
+                || !SongAudioReference.IsUsable(mp3))
+                continue;
+
+            var target = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, name));
+            if (File.Exists(target) || IsReparsePoint(target))
+            {
+                // Occupied: identical bytes are an idempotent re-save —
+                // different content is a hard refusal, not a substitution.
+                if (IsReparsePoint(target)
+                    || new FileInfo(target).Length != mp3.Length
+                    || !File.ReadAllBytes(target).AsSpan().SequenceEqual(mp3))
+                    throw new IOException($"The audio file '{name}' already exists with different content.");
+                continue;
+            }
+            WriteAtomic(target, mp3, overwrite: false);
+            created.Add(target);
+        }
+    }
+
+    /// <summary>
+    /// Opens a referenced audio attachment as a bounded read-only stream —
+    /// the CURRENT saved chart must reference this exact leaf name, so an
+    /// unsaved or renamed slot can never address an arbitrary file. The
+    /// stream is a plain open beneath the mutation gate: size capped,
+    /// reparse-checked on the file and every ancestor.
+    /// </summary>
+    public Task<Stream?> OpenSongAudioAsync(Guid songId, string fileName, CancellationToken cancellationToken = default)
+    {
+        EnsureInitialized();
+        if (!SongAudioReference.IsSafeFileName(fileName))
+            return Task.FromResult<Stream?>(null);
+
+        lock (_mutationGate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (!_songPaths.TryGetValue(songId, out var path)
+                    || IsReparsePoint(path) || !File.Exists(path))
+                    return Task.FromResult<Stream?>(null);
+                EnsureNoReparsePoints(path); // chart ancestors must not redirect out
+
+                // bounded chart read — shared-open, exact length, deny drift
+                byte[] bytes;
+                {
+                    using var chart = new FileStream(
+                        path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var length = chart.Length;
+                    if (length < 1 || length > PortableLibraryFileRules.MaxSheetBytes)
+                        return Task.FromResult<Stream?>(null);
+                    bytes = new byte[(int)length];
+                    chart.ReadExactly(bytes);
+                    if (chart.Position != chart.Length)
+                        return Task.FromResult<Stream?>(null); // grew mid-read
+                }
+                var document = ChordProCodec.Parse(DecodeUtf8(bytes), Path.GetFileName(path));
+                if (document.Id != songId)
+                    return Task.FromResult<Stream?>(null);
+                if (!SongAudioReference.ReferencedFiles(document.Metadata)
+                        .Contains(fileName, StringComparer.OrdinalIgnoreCase))
+                    return Task.FromResult<Stream?>(null); // not referenced — never open by name alone
+
+                var target = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, fileName));
+                EnsureNoReparsePoints(target); // ancestors must not redirect out
+                if (!File.Exists(target) || IsReparsePoint(target))
+                    return Task.FromResult<Stream?>(null);
+                // open first, then bound — a rejected size still disposes
+                var stream = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (stream.Length < 1 || stream.Length > SongAudioReference.MaxBytes)
+                {
+                    stream.Dispose();
+                    return Task.FromResult<Stream?>(null);
+                }
+                return Task.FromResult<Stream?>(stream);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or InvalidDataException or DecoderFallbackException or InvalidOperationException
+                or EndOfStreamException)
+            {
+                return Task.FromResult<Stream?>(null);
+            }
+        }
+    }
     /// renderable-PNG checks — missing, oversized, malformed or redirected
     /// files are skipped quietly so a damaged library still opens.
     /// </summary>
@@ -570,6 +675,16 @@ public sealed class FileLibraryRepository : ILibraryStorage
         return images;
     }
 
+    /// <summary>
+    /// Deletion records a permanent tombstone — <c>Songs/&lt;id&gt;.deleted.json</c>
+    /// — BEFORE the chart leaves, so a partial failure can never produce a
+    /// song that vanished without a marker. The recorded instant is
+    /// <see cref="DateTimeOffset.UtcNow"/> but never earlier than a valid
+    /// existing tombstone (the marker survives restore+delete cycles and
+    /// keeps its latest date; an unsafe or malformed marker refuses the
+    /// delete rather than being replaced). The chart + sidecar then move to
+    /// Trash; setlists and image files are untouched.
+    /// </summary>
     public Task DeleteSongAsync(SongSnapshot expected, CancellationToken cancellationToken = default)
     {
         EnsureInitialized();
@@ -578,12 +693,61 @@ public sealed class FileLibraryRepository : ILibraryStorage
         lock (_mutationGate)
         {
             var path = ResolveRelative(expected.RelativePath);
-            VerifyExpected(path, expected);
-            MoveItemToTrash(path, SyncItemKind.Song, expected.Document.Id);
+            var chartBytes = VerifyExpected(path, expected);
+            cancellationToken.ThrowIfCancellationRequested();
+            var companions = ExclusiveCompanions(path, chartBytes, cancellationToken);
+            var (markerPath, priorMarker) = WriteSongDeletion(expected.Document.Id);
+            try
+            {
+                MoveItemToTrash(path, SyncItemKind.Song, expected.Document.Id, companions);
+            }
+            catch
+            {
+                // best effort, same convention as the sidecar rollback —
+                // a failed move restores the marker's previous state
+                try
+                {
+                    if (priorMarker is not null)
+                        WriteAtomic(markerPath, priorMarker, overwrite: true);
+                    else if (File.Exists(markerPath))
+                        File.Delete(markerPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                throw;
+            }
             _songPaths = new Dictionary<Guid, string>(_songPaths.Where(kv => kv.Key != expected.Document.Id));
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>Writes the tombstone for <paramref name="id"/> at its
+    /// canonical path and returns the path plus the previous marker bytes
+    /// (null when newly created) for rollback. A pre-existing marker must
+    /// parse as this song's tombstone — anything else refuses.</summary>
+    private (string Path, byte[]? PriorBytes) WriteSongDeletion(Guid id)
+    {
+        var markerPath = ResolveRelative(Relative(
+            LibraryFileLayout.SongsDirectory, SongDeletionCodec.FileName(id)));
+
+        byte[]? priorBytes = null;
+        DateTimeOffset? priorInstant = null;
+        if (File.Exists(markerPath) || IsReparsePoint(markerPath))
+        {
+            if (IsReparsePoint(markerPath)
+                || new FileInfo(markerPath).Length > SongDeletionCodec.MaxBytes)
+                throw new IOException($"The deletion marker '{markerPath}' is not a readable tombstone — refusing to replace it.");
+            priorBytes = File.ReadAllBytes(markerPath);
+            priorInstant = SongDeletionCodec.Read(priorBytes, id).DeletedAtUtc;
+        }
+
+        // Monotonic: never let the recorded instant move backwards.
+        var now = DateTimeOffset.UtcNow;
+        var deletedAt = priorInstant is { } prior && prior > now ? prior : now;
+        WriteAtomic(markerPath,
+            SongDeletionCodec.Write(new SongDeletion(id, deletedAt)),
+            overwrite: priorBytes is not null);
+        return (markerPath, priorBytes);
     }
 
     public Task<Setlist> SaveSetlistAsync(Setlist setlist, CancellationToken cancellationToken = default)
@@ -777,7 +941,10 @@ public sealed class FileLibraryRepository : ILibraryStorage
 
     private sealed record Candidate(Guid Id, string Path, string RelativePath, string NormalizedName, SongSummary Summary);
 
-    private void VerifyExpected(string path, SongSnapshot expected)
+    /// <summary>Verifies the expected snapshot and returns the exact
+    /// on-disk bytes it proved — callers that also need the current
+    /// content (e.g. the delete's resource references) never re-read.</summary>
+    private byte[] VerifyExpected(string path, SongSnapshot expected)
     {
         var actual = VerifyExpectedRevision(path, expected.RelativePath, expected.Revision);
 
@@ -786,6 +953,7 @@ public sealed class FileLibraryRepository : ILibraryStorage
         var current = ChordProCodec.Parse(DecodeUtf8(actual), Path.GetFileName(path));
         if (current.Id != expected.Document.Id)
             throw new LibraryConflictException("The file's song ID changed outside the app.", expected.RelativePath, expected.Revision, expected.Revision);
+        return actual;
     }
 
     /// <summary>Reads <paramref name="path"/> and verifies its content
@@ -861,7 +1029,8 @@ public sealed class FileLibraryRepository : ILibraryStorage
     /// </summary>
     private void SaveItemWithSidecar(
         string target, byte[] bytes, bool overwrite,
-        SyncItemKind kind, Guid id, SyncItemMetadata? initialMetadata)
+        SyncItemKind kind, Guid id, SyncItemMetadata? initialMetadata,
+        IReadOnlyList<string>? resources = null)
     {
         var sidecarPath = ResolveRelative(Relative(
             kind == SyncItemKind.Song
@@ -900,6 +1069,10 @@ public sealed class FileLibraryRepository : ILibraryStorage
             }
         }
 
+        // Resources come from the actual chart every save — a stale
+        // imported or prior declaration is never trusted.
+        var declared = resources is { Count: > 0 } ? resources : null;
+
         byte[]? nextBytes;
         if (leaveSidecar)
         {
@@ -907,13 +1080,15 @@ public sealed class FileLibraryRepository : ILibraryStorage
         }
         else if (initialMetadata is { ChangedAtUtc: not null, ContentFingerprint: not null } imported)
         {
-            nextBytes = SyncItemMetadataCodec.Write(imported); // imported stamp travels verbatim
+            // imported stamp, date and properties travel verbatim — only the
+            // resource declaration is rewritten from the chart itself
+            nextBytes = SyncItemMetadataCodec.Write(imported with { Resources = declared });
         }
         else
         {
             var stamped = SyncItemMetadataCodec.RecordContent(
                 initialMetadata ?? prior ?? new SyncItemMetadata(kind, id, null, null),
-                bytes, DateTimeOffset.UtcNow);
+                bytes, DateTimeOffset.UtcNow) with { Resources = declared };
             // A matching first-party stamp proves the content did not move —
             // keep the recorded instant instead of fabricating a new one.
             if (prior is { ContentFingerprint: { } fingerprint }
@@ -962,12 +1137,68 @@ public sealed class FileLibraryRepository : ILibraryStorage
         }
     }
 
+    /// <summary>
+    /// The deleted chart's exclusive companion files — the referenced
+    /// resources no other chart still uses, reduced to real files that
+    /// actually exist under Songs/. Derived from the verified on-disk chart
+    /// bytes (the expected snapshot's document may be an edited object);
+    /// any uncertainty yields no companions, so a shared or unprovable file
+    /// is always left behind.
+    /// </summary>
+    private IReadOnlyList<string>? ExclusiveCompanions(
+        string mainPath, byte[] chartBytes, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> referenced;
+        try
+        {
+            referenced = SongResources.ReferencedFiles(
+                ChordProCodec.Parse(DecodeUtf8(chartBytes), Path.GetFileName(mainPath)));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
+        {
+            return null; // unreadable chart — no cleanup, delete still proceeds
+        }
+        if (referenced.Count == 0)
+            return null;
+
+        var exclusive = SongResourceCleanup.FindExclusiveSongResources(
+            this, mainPath, referenced, cancellationToken);
+        if (exclusive.Count == 0)
+            return null;
+
+        var paths = new List<string>(exclusive.Count);
+        foreach (var leaf in exclusive)
+        {
+            var companion = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, leaf));
+            try
+            {
+                // skip missing, redirected, nonregular or oversized payloads
+                EnsureNoReparsePoints(companion);
+                if (!File.Exists(companion) || IsReparsePoint(companion)
+                    || new FileInfo(companion).Length > PortableLibraryFileRules.EntryByteLimit(leaf))
+                    continue;
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+            paths.Add(companion);
+        }
+        return paths.Count == 0 ? null : paths;
+    }
+
     /// <summary>Moves an item's main file to Trash together with its
     /// canonical metadata sidecar (whatever bytes it carries — even a
-    /// malformed one travels rather than orphaning). The sidecar moves
-    /// first and is restored if the main move fails; a missing or
-    /// reparse-point sidecar is simply left alone.</summary>
-    private void MoveItemToTrash(string mainPath, SyncItemKind kind, Guid id)
+    /// malformed one travels rather than orphaning) and any exclusive
+    /// companion files the caller proved safe. The sidecar and companions
+    /// move first and are restored in reverse if the chart move fails;
+    /// a missing or reparse-point sidecar is simply left alone. With
+    /// companions, the whole unit — chart, sidecar and resources under
+    /// their original leaf names — lands together in a unique
+    /// <c>Trash/&lt;item-id&gt;.&lt;guid&gt;/</c> folder; without them the
+    /// flat unique-name convention is unchanged.</summary>
+    private void MoveItemToTrash(string mainPath, SyncItemKind kind, Guid id,
+        IReadOnlyList<string>? companionPaths = null)
     {
         var sidecarPath = ResolveRelative(Relative(
             kind == SyncItemKind.Song
@@ -975,21 +1206,56 @@ public sealed class FileLibraryRepository : ILibraryStorage
                 : LibraryFileLayout.SetlistsDirectory,
             SyncItemMetadataCodec.FileName(id)));
 
-        string? movedSidecar = null;
+        string? groupDir = null;
+        var ordered = new List<string>();
         if (File.Exists(sidecarPath) && !IsReparsePoint(sidecarPath))
+            ordered.Add(sidecarPath);
+        if (companionPaths is { Count: > 0 })
         {
-            movedSidecar = UniqueTrashPath(sidecarPath);
-            File.Move(sidecarPath, movedSidecar);
+            groupDir = Path.Combine(TrashPath, $"{id:D}.{Guid.NewGuid():N}");
+            ordered.AddRange(companionPaths);
         }
+
+        string TargetFor(string source) => groupDir is null
+            ? UniqueTrashPath(source)
+            : Path.Combine(groupDir, Path.GetFileName(source));
+
+        var moved = new List<(string From, string To)>();
+        var groupCreated = false;
         try
         {
-            File.Move(mainPath, UniqueTrashPath(mainPath));
+            if (groupDir is not null)
+            {
+                EnsureNoReparsePoints(groupDir);
+                Directory.CreateDirectory(groupDir);
+                groupCreated = true;
+            }
+            foreach (var source in ordered)
+            {
+                var target = TargetFor(source);
+                File.Move(source, target);
+                moved.Add((source, target));
+            }
+            var chartTarget = TargetFor(mainPath);
+            File.Move(mainPath, chartTarget);
+            moved.Add((mainPath, chartTarget));
         }
         catch
         {
-            if (movedSidecar is not null)
+            for (var i = moved.Count - 1; i >= 0; i--)
             {
-                try { File.Move(movedSidecar, sidecarPath); }
+                try { File.Move(moved[i].To, moved[i].From); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            // only remove the folder THIS operation created — an empty
+            // preexisting directory is not ours to take
+            if (groupCreated && groupDir is not null)
+            {
+                try
+                {
+                    if (Directory.Exists(groupDir) && !Directory.EnumerateFileSystemEntries(groupDir).Any())
+                        Directory.Delete(groupDir);
+                }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
             throw;

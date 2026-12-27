@@ -18,6 +18,11 @@ public sealed class NativeSongList : ContentView
     /// <summary>Raised with the tapped/added song's id.</summary>
     public event Action<Guid>? SongOpened;
 
+    /// <summary>Normal mode only — the row's icon buttons, with the row's
+    /// <see cref="SongSummary"/> as the button BindingContext.</summary>
+    public event Action<Guid>? SongEditRequested;
+    public event Action<Guid>? SongDeleteRequested;
+
     public NativeSongList(string? rowAction = null)
     {
         _view = new CollectionView
@@ -51,7 +56,7 @@ public sealed class NativeSongList : ContentView
     {
         // the margin lives on the cell, not the card, so the whole item —
         // padding included — belongs to the CollectionView selection target
-        var row = new NativeListRow(action is null ? null : ActionButton(action))
+        var row = new NativeListRow(action is null ? RowActions() : ActionButton(action))
         {
             Margin = new Thickness(0),
         };
@@ -62,6 +67,30 @@ public sealed class NativeSongList : ContentView
             stringFormat: action is null ? "Open {0}" : $"{{0}} — {action}"));
         cell.Children.Add(row);
         return cell;
+
+        IView RowActions()
+        {
+            // icon buttons handle their own tap — they never reach the
+            // CollectionView selection, so edit/delete can't open the song
+            var edit = NativeActionButtons.IconOnly(NativeActionButtons.Edit(), "Edit");
+            var delete = NativeActionButtons.IconOnly(NativeActionButtons.Delete(), "Delete");
+            edit.Clicked += (s, _) =>
+            {
+                if (((Button)s!).BindingContext is SongSummary song)
+                    SongEditRequested?.Invoke(song.Id);
+            };
+            delete.Clicked += (s, _) =>
+            {
+                if (((Button)s!).BindingContext is SongSummary song)
+                    SongDeleteRequested?.Invoke(song.Id);
+            };
+            return new HorizontalStackLayout
+            {
+                Spacing = 2,
+                VerticalOptions = LayoutOptions.Center,
+                Children = { edit, delete },
+            };
+        }
 
         Button ActionButton(string text)
         {

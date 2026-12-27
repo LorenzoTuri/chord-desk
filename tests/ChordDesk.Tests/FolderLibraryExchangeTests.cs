@@ -758,4 +758,587 @@ public class FolderLibraryExchangeTests
         }
         finally { TryDelete(parent); }
     }
+
+    // ---- deletion tombstones ------------------------------------------------
+
+    private static void WriteTombstone(string songsDir, Guid id, DateTimeOffset when) =>
+        File.WriteAllBytes(Path.Combine(songsDir, SongDeletionCodec.FileName(id)),
+            SongDeletionCodec.Write(new SongDeletion(id, when)));
+
+    /// <summary>A live chart + a TRUSTED sidecar — first-party stamp that
+    /// matches the chart bytes, the only date tombstone arbitration accepts.</summary>
+    private static void WriteLiveSong(string songsDir, Guid id, string title,
+        DateTimeOffset when, string? body = null)
+    {
+        var chart = Utf8NoBom.GetBytes(SongSource(id, title, body));
+        File.WriteAllBytes(Path.Combine(songsDir, $"{id:D}.cho"), chart);
+        File.WriteAllBytes(Path.Combine(songsDir, SyncItemMetadataCodec.FileName(id)),
+            SyncItemMetadataCodec.Write(SyncItemMetadataCodec.RecordContent(
+                new SyncItemMetadata(SyncItemKind.Song, id, null, null), chart, when)));
+    }
+
+    private static string RemoteSongs(string dest) => Path.Combine(dest, "Songs");
+
+    [Fact]
+    public async Task Tombstone_soft_deletes_the_stale_remote_copy_and_records_the_marker()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteLiveSong(RemoteSongs(dest), songId, "Gone", deleted.AddHours(-1));
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var entry = Assert.Single(preview.Entries);
+            Assert.Equal(FolderExchangeDirection.DeleteOnSharedFolder, entry.Direction);
+            Assert.Equal(songId, entry.ItemId);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+
+            // marker recorded on the shared side; stale copy moved to its Trash
+            var markerPath = Path.Combine(RemoteSongs(dest), SongDeletionCodec.FileName(songId));
+            Assert.Equal(deleted, SongDeletionCodec.Read(File.ReadAllBytes(markerPath), songId).DeletedAtUtc);
+            Assert.Empty(Directory.EnumerateFiles(RemoteSongs(dest), "*.cho"));
+            Assert.Equal(2, Directory.GetFiles(Path.Combine(dest, "Trash")).Length);
+
+            // the device's own tombstone is untouched; a fresh preview is clean
+            Assert.Equal(deleted, SongDeletionCodec.Read(
+                File.ReadAllBytes(Path.Combine(lib.Repo.SongsPath, SongDeletionCodec.FileName(songId))),
+                songId).DeletedAtUtc);
+            var next = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Empty(next.Entries);
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task Tombstone_soft_deletes_a_stale_copy_on_this_device_too()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            var fresh = deleted.AddHours(1);
+            // this device carries the tombstone AND a stale live copy;
+            // the shared side carries a strictly newer copy.
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+            WriteLiveSong(lib.Repo.SongsPath, songId, "Stale Local", deleted.AddHours(-2));
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteLiveSong(RemoteSongs(dest), songId, "Newer Remote", fresh);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(2, preview.Entries.Count);
+            Assert.Contains(preview.Entries,
+                e => e.Direction == FolderExchangeDirection.DeleteOnDevice && e.ItemId == songId);
+            Assert.Contains(preview.Entries,
+                e => e.Direction == FolderExchangeDirection.RecordDeletionOnSharedFolder && e.ItemId == songId);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(2, applied);
+            Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.cho"));
+            Assert.Equal(2, Directory.GetFiles(lib.Repo.TrashPath).Length);
+            Assert.True(File.Exists(Path.Combine(RemoteSongs(dest), SongDeletionCodec.FileName(songId))));
+            Assert.Single(Directory.EnumerateFiles(RemoteSongs(dest), "*.cho")); // newer copy stays
+
+            // the soft-delete was reviewed only — the NEXT preview restores
+            // the newer remote copy to this device (the tombstone still governs).
+            var next = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var restore = Assert.Single(next.Entries);
+            Assert.Equal(FolderExchangeDirection.ToDevice, restore.Direction);
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task A_live_copy_with_no_trusted_date_conflicts_and_nothing_moves()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            WriteTombstone(lib.Repo.SongsPath, songId, DateTimeOffset.UtcNow);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            // live chart with NO sidecar at all → the change date is unknowable
+            File.WriteAllText(Path.Combine(RemoteSongs(dest), $"{songId:D}.cho"),
+                SongSource(songId, "Mystery"), Utf8NoBom);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var entry = Assert.Single(preview.Entries);
+            Assert.Equal(FolderExchangeDirection.Conflict, entry.Direction);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(0, applied);
+            Assert.Single(Directory.EnumerateFiles(RemoteSongs(dest), "*.cho"));
+            Assert.Empty(Directory.EnumerateFiles(RemoteSongs(dest), "*.deleted.json")); // no marker written either
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task An_opaque_stamped_live_copy_also_conflicts()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            WriteTombstone(lib.Repo.SongsPath, songId, DateTimeOffset.UtcNow);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            var chart = Utf8NoBom.GetBytes(SongSource(songId, "Imported"));
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), $"{songId:D}.cho"), chart);
+            // imported stamp — dated, but not a verifiable first-party stamp
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), SyncItemMetadataCodec.FileName(songId)),
+                SyncItemMetadataCodec.Write(new SyncItemMetadata(
+                    SyncItemKind.Song, songId, DateTimeOffset.UtcNow.AddYears(-3), "opaque:xyz")));
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(FolderExchangeDirection.Conflict, Assert.Single(preview.Entries).Direction);
+            Assert.Equal(0, await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task A_newer_live_copy_restores_to_the_missing_side_and_keeps_the_tombstone()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            var chart = Utf8NoBom.GetBytes(SongSource(songId, "Edited after delete"));
+            WriteLiveSong(RemoteSongs(dest), songId, "Edited after delete", deleted.AddHours(2));
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(2, preview.Entries.Count);
+            Assert.Contains(preview.Entries, e => e.Direction == FolderExchangeDirection.ToDevice);
+            Assert.Contains(preview.Entries, e => e.Direction == FolderExchangeDirection.RecordDeletionOnSharedFolder);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(2, applied);
+            Assert.Equal(chart, File.ReadAllBytes(Path.Combine(lib.Repo.SongsPath, $"{songId:D}.cho")));
+            // both sides now carry the tombstone alongside the newer song
+            Assert.True(File.Exists(Path.Combine(lib.Repo.SongsPath, SongDeletionCodec.FileName(songId))));
+            Assert.True(File.Exists(Path.Combine(RemoteSongs(dest), SongDeletionCodec.FileName(songId))));
+
+            var next = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Empty(next.Entries); // converged — nothing left to do
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task Equal_tombstones_plan_nothing()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteTombstone(RemoteSongs(dest), songId, deleted);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Empty(preview.Entries);
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task A_newer_remote_tombstone_is_recorded_on_this_device()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var earlier = DateTimeOffset.UtcNow.AddDays(-1);
+            var later = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, earlier);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteTombstone(RemoteSongs(dest), songId, later);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var entry = Assert.Single(preview.Entries);
+            Assert.Equal(FolderExchangeDirection.RecordDeletionOnDevice, entry.Direction);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+            Assert.Equal(later, SongDeletionCodec.Read(File.ReadAllBytes(
+                Path.Combine(lib.Repo.SongsPath, SongDeletionCodec.FileName(songId))), songId).DeletedAtUtc);
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task A_malformed_tombstone_fails_the_whole_preview()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{Guid.NewGuid():D}.cho"),
+                SongSource(Guid.NewGuid(), "Fine"), Utf8NoBom); // unrelated content never compensates
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            File.WriteAllText(Path.Combine(RemoteSongs(dest), $"{Guid.NewGuid():D}.deleted.json"),
+                "garbage", Utf8NoBom);
+
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => Exchange.PreviewFolderExchangeAsync(lib.Repo, parent));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task Tombstone_exchange_leaves_setlists_and_dangling_refs_alone()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var setlistId = Guid.NewGuid();
+            WriteTombstone(lib.Repo.SongsPath, songId, DateTimeOffset.UtcNow);
+            var setlist = SetlistJson(setlistId, "Friday", songId); // refs the deleted song
+            File.WriteAllText(Path.Combine(lib.Repo.SetlistsPath, $"{setlistId:D}.json"), setlist, Utf8NoBom);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(2, preview.Entries.Count);
+            Assert.Contains(preview.Entries,
+                e => e.ItemId == setlistId && e.Direction == FolderExchangeDirection.ToSharedFolder);
+            Assert.Contains(preview.Entries,
+                e => e.ItemId == songId && e.Direction == FolderExchangeDirection.RecordDeletionOnSharedFolder);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(2, applied);
+            Assert.Equal(Utf8NoBom.GetBytes(setlist),
+                File.ReadAllBytes(Path.Combine(dest, "Setlists", $"{setlistId:D}.json")));
+            Assert.True(File.Exists(Path.Combine(RemoteSongs(dest), SongDeletionCodec.FileName(songId))));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task Apply_refuses_when_a_tombstone_changed_since_preview()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            WriteTombstone(lib.Repo.SongsPath, songId, DateTimeOffset.UtcNow.AddDays(-1));
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteTombstone(RemoteSongs(dest), songId, DateTimeOffset.UtcNow);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), SongDeletionCodec.FileName(songId)),
+                SongDeletionCodec.Write(new SongDeletion(songId, DateTimeOffset.UtcNow.AddDays(1))));
+
+            await Assert.ThrowsAsync<LibraryConflictException>(
+                () => Exchange.ApplyFolderExchangeAsync(lib.Repo, preview));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    // ---- audio attachments (referenced Songs/audio-*.mp3) ----------------
+
+    private static string SongSourceWithAudio(Guid id, string title,
+        string? original, string? recorded) =>
+        $"{{title: {title}}}\n{{meta: chorddesk_id {id:D}}}\n"
+        + (original is not null ? $"{{meta: chorddesk_audio_original {original}}}\n" : "")
+        + (recorded is not null ? $"{{meta: chorddesk_audio_recorded {recorded}}}\n" : "")
+        + "\nlyrics\n";
+
+    [Fact]
+    public async Task Exchange_sends_both_referenced_mp3s_and_never_orphans()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var original = SongAudioReferenceTests.Name(41);
+            var recorded = SongAudioReferenceTests.Name(42);
+            var mp3A = SongAudioReferenceTests.Mp3(fill: 0x61);
+            var mp3B = SongAudioReferenceTests.Mp3WithId3();
+            var song = SongSourceWithAudio(songId, "With Audio", original, recorded);
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{songId:D}.cho"), song, Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, original), mp3A);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, recorded), mp3B);
+            // an orphan MP3 no chart references — must never travel
+            var orphan = SongAudioReferenceTests.Name(43);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, orphan), SongAudioReferenceTests.Mp3());
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(FolderExchangeDirection.ToSharedFolder,
+                preview.Entries.Single(e => e.ItemId == songId).Direction);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+
+            Assert.Equal(Utf8NoBom.GetBytes(song),
+                File.ReadAllBytes(Path.Combine(dest, "Songs", $"{songId:D}.cho")));
+            Assert.Equal(mp3A, File.ReadAllBytes(Path.Combine(dest, "Songs", original)));
+            Assert.Equal(mp3B, File.ReadAllBytes(Path.Combine(dest, "Songs", recorded)));
+            Assert.False(File.Exists(Path.Combine(dest, "Songs", orphan)));
+        }
+        finally
+        {
+            TryDelete(parent);
+        }
+    }
+
+    [Fact]
+    public async Task Exchange_receives_a_referenced_mp3_from_the_remote_side()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var audio = SongAudioReferenceTests.Name(44);
+            var mp3 = SongAudioReferenceTests.Mp3(fill: 0x62);
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            File.WriteAllText(Path.Combine(dest, "Songs", $"{songId:D}.cho"),
+                SongSourceWithAudio(songId, "Remote Audio", audio, null), Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(dest, "Songs", audio), mp3);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(FolderExchangeDirection.ToDevice,
+                preview.Entries.Single(e => e.ItemId == songId).Direction);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+
+            Assert.Equal(mp3, File.ReadAllBytes(Path.Combine(lib.Repo.SongsPath, audio)));
+        }
+        finally
+        {
+            TryDelete(parent);
+        }
+    }
+
+    [Fact]
+    public async Task Exchange_does_not_travel_a_corrupt_referenced_mp3()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var audio = SongAudioReferenceTests.Name(45);
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{songId:D}.cho"),
+                SongSourceWithAudio(songId, "Corrupt Audio", audio, null), Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, audio),
+                "this is not an mp3"u8.ToArray());
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+
+            // the chart still travels — a bad payload never silently substitutes
+            Assert.True(File.Exists(Path.Combine(dest, "Songs", $"{songId:D}.cho")));
+            Assert.False(File.Exists(Path.Combine(dest, "Songs", audio)));
+        }
+        finally
+        {
+            TryDelete(parent);
+        }
+    }
+
+    // ---- exclusive resources follow a tombstone soft-delete -------------
+
+    /// <summary>A live chart + trusted stamped sidecar, optionally claiming
+    /// resource leaves the chart does not reference — only the chart's own
+    /// references may authorize a companion move.</summary>
+    private static void WriteRemoteSongWithResources(
+        string songsDir, Guid id, string title, DateTimeOffset when,
+        string? imageLeaf, string? audioLeaf, string[]? claimedResources = null)
+    {
+        var chart = Utf8NoBom.GetBytes(
+            $"{{title: {title}}}\n{{meta: chorddesk_id {id:D}}}\n"
+            + (audioLeaf is not null ? $"{{meta: chorddesk_audio_original {audioLeaf}}}\n" : "")
+            + "\n"
+            + (imageLeaf is not null ? $"{{image: {imageLeaf}}}\n" : "")
+            + "lyrics\n");
+        File.WriteAllBytes(Path.Combine(songsDir, $"{id:D}.cho"), chart);
+        var meta = SyncItemMetadataCodec.RecordContent(
+            new SyncItemMetadata(SyncItemKind.Song, id, null, null, Resources: claimedResources),
+            chart, when);
+        File.WriteAllBytes(Path.Combine(songsDir, SyncItemMetadataCodec.FileName(id)),
+            SyncItemMetadataCodec.Write(meta));
+    }
+
+    [Fact]
+    public async Task Tombstone_delete_moves_the_chart_with_its_exclusive_resources()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+
+            var audio = SongAudioReferenceTests.Name(46);
+            var mp3 = SongAudioReferenceTests.Mp3(fill: 0x63);
+            var png = Png(0x71);
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteRemoteSongWithResources(RemoteSongs(dest), songId, "Gone",
+                deleted.AddHours(-1), "riff.png", audio);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), "riff.png"), png);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), audio), mp3);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var entry = Assert.Single(preview.Entries);
+            Assert.Equal(FolderExchangeDirection.DeleteOnSharedFolder, entry.Direction);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+
+            // chart + sidecar + both exclusive companions land in ONE
+            // Trash/<id>.<guid>/ group under their original leaf names
+            var remoteTrash = Path.Combine(dest, "Trash");
+            var group = Assert.Single(Directory.GetDirectories(remoteTrash));
+            Assert.StartsWith($"{songId:D}.", Path.GetFileName(group), StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(
+                new[] { audio, "riff.png", $"{songId:D}.cho", SyncItemMetadataCodec.FileName(songId) }
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase),
+                Directory.EnumerateFiles(group).Select(Path.GetFileName)
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase));
+            Assert.Equal(mp3, File.ReadAllBytes(Path.Combine(group, audio)));
+            Assert.Equal(png, File.ReadAllBytes(Path.Combine(group, "riff.png")));
+            Assert.Empty(Directory.EnumerateFiles(RemoteSongs(dest), "*.png"));
+            Assert.Empty(Directory.EnumerateFiles(RemoteSongs(dest), "*.mp3"));
+
+            var next = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Empty(next.Entries);
+        }
+        finally
+        {
+            TryDelete(parent);
+        }
+    }
+
+    [Fact]
+    public async Task Tombstone_delete_keeps_a_resource_an_incoming_song_needs()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var keeperId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+            // a live local chart references shared.png — it is PLANNED for
+            // the remote in the same apply, so the remote's stale copy must
+            // not take the file with it into Trash
+            WriteRemoteSongWithResources(lib.Repo.SongsPath, keeperId, "Keeper",
+                deleted, "shared.png", audioLeaf: null);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, "shared.png"), Png(0x72));
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            WriteRemoteSongWithResources(RemoteSongs(dest), songId, "Gone",
+                deleted.AddHours(-1), "shared.png", audioLeaf: null);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), "shared.png"), Png(0x72));
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Contains(preview.Entries,
+                e => e.Direction == FolderExchangeDirection.DeleteOnSharedFolder && e.ItemId == songId);
+            Assert.Contains(preview.Entries,
+                e => e.Direction == FolderExchangeDirection.ToSharedFolder && e.ItemId == keeperId);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(2, applied);
+
+            // shared.png is protected: the deleted chart left it behind —
+            // flat unique-name moves only, no group folder
+            var remoteTrash = Path.Combine(dest, "Trash");
+            Assert.Empty(Directory.GetDirectories(remoteTrash));
+            Assert.Equal(2, Directory.GetFiles(remoteTrash).Length);
+            Assert.Equal(Png(0x72), File.ReadAllBytes(
+                Path.Combine(RemoteSongs(dest), "shared.png")));
+        }
+        finally
+        {
+            TryDelete(parent);
+        }
+    }
+
+    [Fact]
+    public async Task Tombstone_delete_ignores_a_forged_remote_sidecar_claim()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+            WriteTombstone(lib.Repo.SongsPath, songId, deleted);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            // the chart references NOTHING but its sidecar claims stray.png —
+            // sidecar declarations never authorize a move
+            WriteRemoteSongWithResources(RemoteSongs(dest), songId, "Gone",
+                deleted.AddHours(-1), imageLeaf: null, audioLeaf: null,
+                claimedResources: new[] { "stray.png" });
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), "stray.png"), Png(0x73));
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(1, applied);
+
+            Assert.True(File.Exists(Path.Combine(RemoteSongs(dest), "stray.png")));
+            Assert.Empty(Directory.GetDirectories(Path.Combine(dest, "Trash")));
+            Assert.Equal(2, Directory.GetFiles(Path.Combine(dest, "Trash")).Length);
+        }
+        finally
+        {
+            TryDelete(parent);
+        }
+    }
 }

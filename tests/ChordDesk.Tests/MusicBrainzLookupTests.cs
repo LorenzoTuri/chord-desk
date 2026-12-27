@@ -85,12 +85,13 @@ public class MusicBrainzLookupTests
     {
         var stub = new StubHandler
         {
-            Responder = _ => new(HttpStatusCode.ServiceUnavailable)
-            { Content = new StringContent("down") }
+            Responder = _ => new(HttpStatusCode.BadRequest)
+            { Content = new StringContent("bad query") }
         };
         var lookup = new MusicBrainzSongMetadataLookup(new HttpClient(stub));
         var ex = await Assert.ThrowsAsync<MetadataLookupException>(() => lookup.FindAsync("x", null));
-        Assert.Contains("503", ex.Message);
+        Assert.Contains("400", ex.Message);
+        Assert.Equal(1, stub.Calls); // permanent status — never retried
     }
 
     [Fact]
@@ -147,9 +148,37 @@ public class MusicBrainzLookupTests
         var lookup = new MusicBrainzSongMetadataLookup(new HttpClient(stub));
 
         var ex = await Assert.ThrowsAsync<MetadataLookupException>(() => lookup.FindAsync("x", null));
-        Assert.Equal(2, stub.Calls); // one retry, then give up
+        Assert.Equal(3, stub.Calls); // two retries, then give up
         Assert.Contains("busy", ex.Message);
         Assert.Contains("429", ex.Message);
+    }
+
+    [Fact]
+    public async Task Transient_transient_then_success()
+    {
+        var stub = new StubHandler();
+        stub.Responder = _ => stub.Calls <= 2
+            ? new(HttpStatusCode.BadGateway) { Content = new StringContent("bad gateway") }
+            : new(HttpStatusCode.OK) { Content = new StringContent(FixtureJson, Encoding.UTF8, "application/json") };
+        var lookup = new MusicBrainzSongMetadataLookup(new HttpClient(stub));
+
+        var r = await lookup.FindAsync("Blue in Green", null);
+        Assert.Equal(3, stub.Calls);
+        Assert.Equal(2, r.Count);
+    }
+
+    [Fact]
+    public async Task Network_errors_retry_then_give_up()
+    {
+        var stub = new StubHandler
+        {
+            Responder = _ => throw new HttpRequestException("connection reset")
+        };
+        var lookup = new MusicBrainzSongMetadataLookup(new HttpClient(stub));
+
+        var ex = await Assert.ThrowsAsync<MetadataLookupException>(() => lookup.FindAsync("x", null));
+        Assert.Equal(3, stub.Calls); // transport error — two retries, then give up
+        Assert.Contains("could not be reached", ex.Message);
     }
 
     [Fact]

@@ -11,13 +11,17 @@ using ChordDesk.Storage.FileSystem.Repositories;
 namespace ChordDesk.Sync.FileSystem;
 
 /// <summary>
-/// Add-only exchange between the open library and a managed sibling folder
+/// Reviewed exchange between the open library and a managed sibling folder
 /// ("&lt;chosen parent&gt;/ChordDesk Sync") in ordinary library layout —
-/// library.json, flat Songs/*.cho with *.png attachments and metadata
-/// sidecars, Setlists/*.json. No archives, no updates, no deletes: only
-/// missing item ids travel in either direction, and the same id with
+/// library.json, flat Songs/*.cho with *.png attachments, metadata
+/// sidecars and *.deleted.json tombstones, Setlists/*.json. No archives:
+/// only missing item ids travel in either direction, and the same id with
 /// different content is labelled a conflict and left untouched on both
-/// sides.
+/// sides. Song deletion syncs through tombstones — a marker postdating a
+/// live copy plans a reviewed soft-delete (chart + sidecar move to Trash,
+/// never a permanent delete), a newer live copy restores to the missing
+/// side, and a live copy whose change date cannot be trusted is a
+/// conflict; markers propagate like content and are kept indefinitely.
 ///
 /// Preview is side-effect-free — it reads bounded byte snapshots of both
 /// sides under the repository's mutation gate and freezes the exact bytes
@@ -50,9 +54,26 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
     private sealed record Inventory(
         string? MarkerHash,
         IReadOnlyDictionary<(SyncItemKind, Guid), Item> Items,
+        IReadOnlyDictionary<Guid, (SongDeletion Deletion, PortableFile File)> Deletions,
         IReadOnlyDictionary<string, PortableFile> AllFiles);
     private sealed record Scanned(Inventory Inventory, List<FolderExchangeEntry> Conflicts);
     private sealed record PlannedItem(Item Source, FolderExchangeDirection Direction);
+
+    /// <summary>One reviewed tombstone action: ensure the latest marker on
+    /// a side (write only when it lacks the latest deletion — the existing
+    /// marker's bytes are the replace precondition), then optionally move a
+    /// stale live copy (chart + valid sidecar only) to that side's Trash.
+    /// The marker lands before any move — a soft-delete never outlives its
+    /// tombstone.</summary>
+    private sealed record PlannedDeletion(
+        Guid SongId,
+        string Name,
+        FolderExchangeDirection Direction,
+        byte[] MarkerBytes,
+        string MarkerRelative,
+        string? ExpectedMarkerHash,
+        bool WriteMarker,
+        Item? LiveItem);
 
     /// <summary>The concrete preview token — ownership is the provider
     /// binding: only this repository instance may apply it.</summary>
@@ -69,6 +90,7 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         /// libraries and only carry the plain library marker.</summary>
         public required bool RequireExchangeMarker { get; init; }
         public required IReadOnlyList<PlannedItem> Plan { get; init; }
+        public required IReadOnlyList<PlannedDeletion> Deletions { get; init; }
         public required IReadOnlyList<FolderExchangeEntry> Entries { get; init; }
     }
 
@@ -122,9 +144,11 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
             }
 
             var conflicts = local.Conflicts.Concat(remote.Conflicts).ToList();
-            var plan = BuildPlan(local.Inventory, remote.Inventory, conflicts);
-            var entries = plan
+            var (adds, deletions) = BuildPlan(local.Inventory, remote.Inventory, conflicts);
+            var entries = adds
                 .Select(p => new FolderExchangeEntry(p.Source.Kind, p.Source.Id, p.Source.Name, p.Direction))
+                .Concat(deletions.Select(d => new FolderExchangeEntry(
+                    SyncItemKind.Song, d.SongId, d.Name, d.Direction)))
                 .Concat(conflicts)
                 .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(e => e.ItemId.ToString("D"), StringComparer.Ordinal)
@@ -139,7 +163,8 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
                 Remote = remote.Inventory,
                 RemoteAbsent = remoteAbsent,
                 RequireExchangeMarker = requireExchangeMarker,
-                Plan = plan,
+                Plan = adds,
+                Deletions = deletions,
                 Entries = entries,
             };
         }
@@ -158,7 +183,7 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         // another instance of this provider can never drive writes here.
         if (preview is not Preview plan || !ReferenceEquals(plan.Owner, repo))
             throw new ArgumentException("The exchange preview was not prepared by this library.", nameof(preview));
-        if (plan.Plan.Count == 0)
+        if (plan.Plan.Count == 0 && plan.Deletions.Count == 0)
             return 0; // nothing to exchange — no lock, no partner folder, no writes
 
         lock (repo.MutationGate)
@@ -281,12 +306,15 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         }
     }
 
-    /// <summary>Publishes each planned item's frozen bytes — referenced
-    /// attachments first, then the metadata sidecar, the main file last.
+    /// <summary>Publishes the reviewed plan: tombstone actions first —
+    /// every marker lands before the stale copy it retires moves to that
+    /// side's Trash — then each planned item's frozen bytes (referenced
+    /// attachments first, then the metadata sidecar, the main file last).
     /// Identical existing bytes are skipped; path or inventory drift during
     /// placement refuses the whole run with the writes already made in the
     /// message — a silent skip would report a success that never happened.
-    /// Nothing is ever overwritten or rolled back.</summary>
+    /// Trashed copies land under unique Trash names; nothing is ever
+    /// overwritten outside a verified marker replace or rolled back.</summary>
     private static int WritePlan(
         FileLibraryRepository repo, Preview plan, string destination,
         Inventory freshLocal, Inventory freshRemote, CancellationToken cancellationToken)
@@ -297,6 +325,66 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         var claimsToDevice = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var writtenToShared = new HashSet<string>(StringComparer.Ordinal); // own File.Move results
         var writtenToDevice = new HashSet<string>(StringComparer.Ordinal);
+
+        // Resources an incoming song will still need on each target — a
+        // deletion never takes a file a planned add is about to reference.
+        // Derived from the add's primary chart bytes, never its sidecar.
+        var protectedToShared = ProtectedSongResources(plan, towardShared: true);
+        var protectedToDevice = ProtectedSongResources(plan, towardShared: false);
+
+        foreach (var deletion in plan.Deletions)
+        {
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var toShared = deletion.Direction
+                    is FolderExchangeDirection.DeleteOnSharedFolder
+                    or FolderExchangeDirection.RecordDeletionOnSharedFolder;
+                var targetRoot = toShared ? destination : repo.Root;
+                var receiver = toShared ? freshRemote : freshLocal;
+
+                if (deletion.WriteMarker)
+                {
+                    var markerKey = deletion.MarkerRelative.Normalize(NormalizationForm.FormC);
+                    var markerTarget = CombineInside(targetRoot, deletion.MarkerRelative);
+                    if (deletion.ExpectedMarkerHash is null)
+                    {
+                        if (receiver.AllFiles.ContainsKey(markerKey)
+                            || File.Exists(markerTarget)
+                            || FileLibraryRepository.IsReparsePoint(markerTarget))
+                            throw Occupied(deletion.MarkerRelative);
+                        PlaceFile(repo, markerTarget, deletion.MarkerBytes, cancellationToken);
+                    }
+                    else
+                    {
+                        // The preview saw a marker here — SameInventory
+                        // guaranteed it is still the same file; re-verify the
+                        // exact bytes before replacing, never blind-overwrite.
+                        if (!receiver.AllFiles.TryGetValue(markerKey, out var existing)
+                            || !string.Equals(existing.Relative, deletion.MarkerRelative, StringComparison.Ordinal)
+                            || !string.Equals(existing.Hash, deletion.ExpectedMarkerHash, StringComparison.Ordinal))
+                            throw Occupied(deletion.MarkerRelative);
+                        VerifyBytesOnDisk(markerTarget, existing, cancellationToken);
+                        ReplaceFile(repo, markerTarget, deletion.MarkerBytes, cancellationToken);
+                    }
+                    filesWritten++;
+                }
+
+                if (deletion.LiveItem is { } live)
+                    filesWritten += SoftDeleteSong(repo, targetRoot, live,
+                        toShared ? protectedToShared : protectedToDevice, cancellationToken);
+                applied++;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException
+                or UnauthorizedAccessException or OperationCanceledException)
+            {
+                if (filesWritten == 0 && ex is OperationCanceledException)
+                    throw; // nothing written — plain cancellation, no changes implied
+                throw new IOException(
+                    $"The exchange stopped after writing {filesWritten} file(s): {ex.Message} "
+                    + "Changes already made were left in place — run Preview exchange again before retrying.", ex);
+            }
+        }
 
         foreach (var planned in plan.Plan)
         {
@@ -365,13 +453,233 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
                     throw; // nothing written — plain cancellation, no additions implied
                 throw new IOException(
                     $"The exchange stopped after writing {filesWritten} file(s): {ex.Message} "
-                    + "Additions already made were left in place — run Preview exchange again before retrying.", ex);
+                    + "Changes already made were left in place — run Preview exchange again before retrying.", ex);
             }
         }
         return applied;
 
         static IOException Occupied(string relative) => new(
             $"The target '{relative}' changed since the preview — refusing to write over it.");
+    }
+
+    /// <summary>Resource leaves referenced by any song this same apply
+    /// will ADD to one target — a deletion must never take a file an
+    /// incoming chart needs. Read from each plan item's primary chart
+    /// bytes (<c>Files[^1]</c>), never from sidecar claims.</summary>
+    private static HashSet<string> ProtectedSongResources(Preview plan, bool towardShared)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var planned in plan.Plan)
+        {
+            if ((planned.Direction == FolderExchangeDirection.ToSharedFolder) != towardShared
+                || planned.Source.Kind != SyncItemKind.Song || planned.Source.Files.Count == 0)
+                continue;
+            var main = planned.Source.Files[^1];
+            try
+            {
+                foreach (var leaf in SongResources.ReferencedFiles(ChordProCodec.Parse(
+                    FileLibraryRepository.DecodeUtf8(main.Bytes), Path.GetFileName(main.Relative))))
+                    names.Add(leaf);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
+            {
+                // unparseable chart — its attachments never made the plan anyway
+            }
+        }
+        return names;
+    }
+
+    /// <summary>Moves a stale live copy into the target side's Trash —
+    /// chart + sidecar + the companion resources only this chart still
+    /// uses: shared files stay behind, the tombstone stays in Songs/.
+    /// Companions are only the tracked, byte-verified payloads the chart
+    /// references (never the sidecar's claims), and the exclusivity scan
+    /// re-parses the sibling charts on disk at move time — any unreadable
+    /// sibling protects everything. Source bytes are re-confirmed against
+    /// the previewed inventory at move time and all paths pass the same
+    /// reparse checks; sidecar and companions move first and are restored
+    /// in reverse if the chart move fails — nothing is ever deleted
+    /// outright. With companions the unit lands together in a unique
+    /// <c>Trash/&lt;song-id&gt;.&lt;guid&gt;/</c> folder under the original
+    /// leaf names; without them the flat unique-name convention holds.
+    /// Returns the number of files moved so mid-apply failure reports
+    /// count real changes.</summary>
+    private static int SoftDeleteSong(
+        FileLibraryRepository repo, string targetRoot,
+        Item item, ISet<string> protectedLeaves, CancellationToken cancellationToken)
+    {
+        var trashDir = Path.Combine(targetRoot, LibraryFileLayout.TrashDirectory);
+        repo.EnsureNoReparsePoints(trashDir);
+        Directory.CreateDirectory(trashDir);
+        repo.EnsureNoReparsePoints(trashDir);
+
+        var main = item.Files[^1]; // the chart is always last
+        var sidecarRelative = LibraryFileLayout.SongsDirectory + "/" + SyncItemMetadataCodec.FileName(item.Id);
+        var sidecar = item.Files.FirstOrDefault(
+            f => f.Relative.Equals(sidecarRelative, StringComparison.OrdinalIgnoreCase));
+
+        var mainPath = CombineInside(targetRoot, main.Relative);
+        var sidecarPath = sidecar is null ? null : CombineInside(targetRoot, sidecar.Relative);
+        repo.EnsureNoReparsePoints(mainPath);
+        if (sidecarPath is not null)
+            repo.EnsureNoReparsePoints(sidecarPath);
+        VerifyBytesOnDisk(mainPath, main, cancellationToken);
+        if (sidecar is not null && sidecarPath is not null)
+            VerifyBytesOnDisk(sidecarPath, sidecar, cancellationToken);
+        if (FileLibraryRepository.IsReparsePoint(mainPath)
+            || (sidecarPath is not null && FileLibraryRepository.IsReparsePoint(sidecarPath)))
+            throw new IOException(
+                $"The song '{item.Name}' changed since the preview — refusing to move it.");
+
+        // Exclusive companions: tracked payloads the verified chart bytes
+        // reference, minus what incoming songs need, minus what any other
+        // on-disk chart still uses — proven at move time, so two stale
+        // charts sharing a file see the first conservatively keep it and
+        // the second (after the first moved) take it. An unparseable chart
+        // proves nothing and keeps all — but an expected companion whose
+        // bytes drifted fails the move like the chart does.
+        var companions = new List<(string Path, string Relative)>();
+        IReadOnlyList<string> referenced;
+        try
+        {
+            referenced = SongResources.ReferencedFiles(ChordProCodec.Parse(
+                FileLibraryRepository.DecodeUtf8(main.Bytes), Path.GetFileName(main.Relative)));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
+        {
+            referenced = Array.Empty<string>(); // unparseable chart — prove nothing, keep all
+        }
+        referenced = referenced.Where(n => !protectedLeaves.Contains(n)).ToArray();
+        if (referenced.Count > 0)
+        {
+            var exclusive = SongResourceCleanup.FindExclusiveSongResources(
+                Path.Combine(targetRoot, LibraryFileLayout.SongsDirectory),
+                mainPath, referenced, cancellationToken);
+            foreach (var leaf in exclusive)
+            {
+                var file = item.Files.FirstOrDefault(f =>
+                    f != main && f != sidecar
+                    && string.Equals(Path.GetFileName(f.Relative), leaf, StringComparison.OrdinalIgnoreCase)
+                    && f.Relative.StartsWith(LibraryFileLayout.SongsDirectory + "/", StringComparison.OrdinalIgnoreCase));
+                if (file is null)
+                    continue; // referenced but never a tracked payload — leave it
+                var companionPath = CombineInside(targetRoot, file.Relative);
+                repo.EnsureNoReparsePoints(companionPath);
+                if (!File.Exists(companionPath) || FileLibraryRepository.IsReparsePoint(companionPath))
+                    continue; // gone or redirected — nothing to move
+                VerifyBytesOnDisk(companionPath, file, cancellationToken);
+                companions.Add((companionPath, file.Relative));
+            }
+        }
+
+        string? groupDir = null;
+        if (companions.Count > 0)
+            groupDir = Path.Combine(trashDir, $"{item.Id:D}.{Guid.NewGuid():N}");
+
+        string TargetFor(string source) => groupDir is null
+            ? UniqueTrashPath(trashDir, source)
+            : Path.Combine(groupDir, Path.GetFileName(source));
+
+        var moved = 0;
+        var groupCreated = false;
+        var staged = new List<(string From, string To)>();
+        try
+        {
+            if (groupDir is not null)
+            {
+                repo.EnsureNoReparsePoints(groupDir);
+                Directory.CreateDirectory(groupDir);
+                groupCreated = true;
+            }
+            if (sidecarPath is not null)
+            {
+                var sidecarTarget = TargetFor(sidecarPath);
+                File.Move(sidecarPath, sidecarTarget);
+                staged.Add((sidecarPath, sidecarTarget));
+                moved++;
+            }
+            foreach (var (companionPath, _) in companions)
+            {
+                var companionTarget = TargetFor(companionPath);
+                File.Move(companionPath, companionTarget);
+                staged.Add((companionPath, companionTarget));
+                moved++;
+            }
+            var chartTarget = TargetFor(mainPath);
+            File.Move(mainPath, chartTarget);
+            moved++;
+        }
+        catch
+        {
+            for (var i = staged.Count - 1; i >= 0; i--)
+            {
+                try { File.Move(staged[i].To, staged[i].From); }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+            }
+            // only remove the folder THIS operation created — an empty
+            // preexisting directory is not ours to take
+            if (groupCreated && groupDir is not null)
+            {
+                try
+                {
+                    if (Directory.Exists(groupDir) && !Directory.EnumerateFileSystemEntries(groupDir).Any())
+                        Directory.Delete(groupDir);
+                }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+            }
+            throw;
+        }
+        return moved;
+    }
+
+    /// <summary>Re-reads a file and confirms it still carries the exact
+    /// bytes the preview hashed — a cheap belt behind SameInventory for the
+    /// moments between re-scan and the move.</summary>
+    private static void VerifyBytesOnDisk(string path, PortableFile expected, CancellationToken cancellationToken)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists)
+            throw new IOException($"The file '{expected.Relative}' changed since the preview — refusing to use it.");
+        var total = 0L;
+        var bytes = ReadBounded(path, PortableLibraryFileRules.EntryByteLimit(info.Name), ref total, cancellationToken);
+        if (!string.Equals(FileLibraryRepository.RevisionOf(bytes), expected.Hash, StringComparison.Ordinal))
+            throw new IOException($"The file '{expected.Relative}' changed since the preview — refusing to use it.");
+    }
+
+    /// <summary>Unique trash target for a moved file — the original leaf
+    /// plus a random stem, same convention as the repository's own trash.</summary>
+    private static string UniqueTrashPath(string trashDir, string sourcePath) =>
+        Path.Combine(trashDir,
+            $"{Path.GetFileNameWithoutExtension(sourcePath)}.{Guid.NewGuid():N}{Path.GetExtension(sourcePath)}");
+
+    /// <summary>Replaces an existing file's bytes atomically — used only for
+    /// marker updates whose expected content was verified just before.
+    /// </summary>
+    private static void ReplaceFile(FileLibraryRepository repo, string target, byte[] bytes, CancellationToken cancellationToken)
+    {
+        repo.EnsureNoReparsePoints(target);
+        var dir = Path.GetDirectoryName(target)!;
+        var temp = Path.Combine(dir, TempPrefix + Guid.NewGuid().ToString("N"));
+        var created = false;
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temp, target, overwrite: true);
+        }
+        finally
+        {
+            if (created)
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private static void PlaceFile(FileLibraryRepository repo, string target, byte[] bytes, CancellationToken cancellationToken)
@@ -493,6 +801,7 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
     private static Inventory EmptyInventory() => new(
         null,
         new Dictionary<(SyncItemKind, Guid), Item>(),
+        new Dictionary<Guid, (SongDeletion Deletion, PortableFile File)>(),
         new Dictionary<string, PortableFile>(StringComparer.OrdinalIgnoreCase));
 
     /// <summary>Exact byte inventory of one library root: every file under
@@ -547,18 +856,95 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         }
 
         ScanFlat(Path.Combine(root, LibraryFileLayout.SongsDirectory), LibraryFileLayout.SongsDirectory,
-            allFiles, nameKeys, ref total, cancellationToken);
+            allFiles, nameKeys, ref total, cancellationToken,
+            skipLeaf: static n => n.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase));
         ScanFlat(Path.Combine(root, LibraryFileLayout.SetlistsDirectory), LibraryFileLayout.SetlistsDirectory,
             allFiles, nameKeys, ref total, cancellationToken);
 
+        // Audio travels only attached to a live chart: MP3s skipped above
+        // are read ONCE into memory — but only the names an existing chart
+        // actually references. Orphans and stray MP3s stay untracked (they
+        // still occupy their path for apply preflight).
+        var audioRefs = ReferencedAudioNames(allFiles, cancellationToken);
+        var songsDir = Path.Combine(root, LibraryFileLayout.SongsDirectory);
+        foreach (var name in audioRefs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var audioPath = Path.Combine(songsDir, name);
+            if (FileLibraryRepository.IsReparsePoint(audioPath) || !File.Exists(audioPath))
+                continue;
+            Track(audioPath, LibraryFileLayout.SongsDirectory + "/" + name,
+                allFiles, nameKeys, ref total, cancellationToken);
+        }
+
         var conflicts = new List<FolderExchangeEntry>();
+        var deletions = BuildDeletions(allFiles, cancellationToken);
         var items = BuildItems(allFiles, conflicts, cancellationToken);
-        return new Scanned(new Inventory(markerHash, items, allFiles), conflicts);
+        return new Scanned(new Inventory(markerHash, items, deletions, allFiles), conflicts);
+    }
+
+    /// <summary>The distinct safe audio names referenced by any chart's
+    /// bytes in this scan — parsed through the real codec, never inferred
+    /// from file names.</summary>
+    private static HashSet<string> ReferencedAudioNames(
+        Dictionary<string, PortableFile> allFiles, CancellationToken cancellationToken)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in allFiles.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var relative = file.Relative;
+            if (!relative.StartsWith(LibraryFileLayout.SongsDirectory + "/", StringComparison.OrdinalIgnoreCase)
+                || !relative.EndsWith(LibraryFileLayout.SongExtension, StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                var document = ChordProCodec.Parse(
+                    FileLibraryRepository.DecodeUtf8(file.Bytes), Path.GetFileName(relative));
+                foreach (var name in SongAudioReference.ReferencedFiles(document.Metadata))
+                    names.Add(name);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
+            {
+                continue; // unparseable chart — no references to honor
+            }
+        }
+        return names;
+    }
+
+    /// <summary>Parses every <c>Songs/&lt;guid&gt;.deleted.json</c> tombstone
+    /// into the deletion table. Tombstones are fail-closed: a marker-shaped
+    /// name without a parseable id, or deletion content that does not
+    /// validate against that id, refuses the whole scan — a guessed-at
+    /// deletion is worse than no exchange at all. Non-marker names are
+    /// untouched.</summary>
+    private static Dictionary<Guid, (SongDeletion Deletion, PortableFile File)> BuildDeletions(
+        Dictionary<string, PortableFile> allFiles, CancellationToken cancellationToken)
+    {
+        var deletions = new Dictionary<Guid, (SongDeletion, PortableFile)>();
+        foreach (var file in allFiles.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var relative = file.Relative;
+            if (!relative.StartsWith(LibraryFileLayout.SongsDirectory + "/", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var leaf = Path.GetFileName(relative);
+            if (!LibraryFileLayout.IsDeletionName(leaf))
+                continue;
+            if (!SongDeletionCodec.TryGetId(leaf, out var id))
+                throw new InvalidDataException(
+                    $"Deletion tombstone '{relative}' must be named 'Songs/<guid>{SongDeletionCodec.FileSuffix}' — fix or remove it before exchanging.");
+            // Read enforces identity + format — a malformed marker stops
+            // the entire exchange rather than arbitrating with half-truths.
+            deletions[id] = (SongDeletionCodec.Read(file.Bytes, id), file);
+        }
+        return deletions;
     }
 
     private static void ScanFlat(string dir, string relativeDir,
         Dictionary<string, PortableFile> allFiles, HashSet<string> nameKeys,
-        ref long total, CancellationToken cancellationToken)
+        ref long total, CancellationToken cancellationToken,
+        Func<string, bool>? skipLeaf = null)
     {
         if (!Directory.Exists(dir))
             return;
@@ -570,7 +956,8 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         {
             cancellationToken.ThrowIfCancellationRequested();
             var name = Path.GetFileName(path);
-            if (FileLibraryRepository.IsReparsePoint(path) || IsTempName(name))
+            if (FileLibraryRepository.IsReparsePoint(path) || IsTempName(name)
+                || skipLeaf?.Invoke(name) == true)
                 continue;
             Track(path, relativeDir + "/" + name, allFiles, nameKeys, ref total, cancellationToken);
         }
@@ -711,6 +1098,19 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
                     files.Add(png);
             }
 
+            // Referenced audio rides with the chart — a usable MP3 that was
+            // tracked during the second scan pass; unusable payloads stay
+            // behind so a bad file can never silently substitute audio.
+            foreach (var leaf in SongAudioReference.ReferencedFiles(candidate.Document.Metadata)
+                         .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+            {
+                if (allFiles.TryGetValue(
+                        (LibraryFileLayout.SongsDirectory + "/" + leaf).Normalize(NormalizationForm.FormC),
+                        out var mp3)
+                    && SongAudioReference.IsUsable(mp3.Bytes))
+                    files.Add(mp3);
+            }
+
             var sidecarRelative = LibraryFileLayout.SongsDirectory + "/" + SyncItemMetadataCodec.FileName(candidate.Id);
             if (allFiles.TryGetValue(sidecarRelative.Normalize(NormalizationForm.FormC), out var sidecar)
                 && TryReadSidecar(sidecar.Bytes, SyncItemKind.Song, candidate.Id))
@@ -785,20 +1185,29 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
 
     // ---- plan -------------------------------------------------------------
 
-    /// <summary>Add-only decisions: one-side items publish to the other
+    /// <summary>Two plan kinds: add-only publishing for ids untouched by a
+    /// tombstone, and reviewed deletion actions (marker records and Trash
+    /// moves) for ids that carry one. One-side items publish to the other
     /// side unless a target path or file name blocks them; both-side items
-    /// either match byte-for-byte or conflict — nothing updates.</summary>
-    private static List<PlannedItem> BuildPlan(
+    /// either match byte-for-byte or conflict — nothing updates. Tombstoned
+    /// song ids leave the add-only path entirely so the deletion rules own
+    /// them end to end.</summary>
+    private static (List<PlannedItem> Adds, List<PlannedDeletion> Deletions) BuildPlan(
         Inventory local, Inventory remote, List<FolderExchangeEntry> conflicts)
     {
-        var plan = new List<PlannedItem>();
+        var adds = new List<PlannedItem>();
+        var deletions = new List<PlannedDeletion>();
         var claimsToShared = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var claimsToDevice = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // Ids already in doubt (duplicates, titleless) were kept out of the
         // items map on purpose — never let the other side's copy cross.
         var blockedKeys = conflicts.Select(e => (e.Kind, e.ItemId)).ToHashSet();
 
+        var tombstoned = new HashSet<Guid>(local.Deletions.Keys);
+        tombstoned.UnionWith(remote.Deletions.Keys);
+
         var keys = local.Items.Keys.Union(remote.Items.Keys)
+            .Where(k => k.Item1 != SyncItemKind.Song || !tombstoned.Contains(k.Item2))
             .OrderBy(k => k.Item1)
             .ThenBy(k => k.Item2.ToString("D"), StringComparer.Ordinal)
             .ToList();
@@ -822,39 +1231,191 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
             var direction = hasLocal ? FolderExchangeDirection.ToSharedFolder : FolderExchangeDirection.ToDevice;
             var targetFiles = hasLocal ? remote.AllFiles : local.AllFiles;
             var claims = hasLocal ? claimsToShared : claimsToDevice;
-
-            string? blocked = null;
-            foreach (var file in item.Files)
-            {
-                var pathKey = file.Relative.Normalize(NormalizationForm.FormC);
-                if (targetFiles.TryGetValue(pathKey, out var existing)
-                    && !string.Equals(existing.Hash, file.Hash, StringComparison.Ordinal))
-                {
-                    blocked = $"'{file.Relative}' already exists on the other side with different content.";
-                    break;
-                }
-                if (claims.TryGetValue(pathKey, out var claimed)
-                    && !string.Equals(claimed, file.Hash, StringComparison.Ordinal))
-                {
-                    blocked = $"Another exchanged item also needs '{file.Relative}' with different content.";
-                    break;
-                }
-                if (!IsPortableLeafName(Path.GetFileName(file.Relative)))
-                {
-                    blocked = $"'{file.Relative}' is not a portable file name.";
-                    break;
-                }
-            }
-            if (blocked is not null)
-            {
-                conflicts.Add(new FolderExchangeEntry(item.Kind, item.Id, item.Name, FolderExchangeDirection.Conflict, blocked));
-                continue;
-            }
-            foreach (var file in item.Files)
-                claims[file.Relative.Normalize(NormalizationForm.FormC)] = file.Hash;
-            plan.Add(new PlannedItem(item, direction));
+            if (TryPlanAdd(item, targetFiles, claims, direction, conflicts) is { } planned)
+                adds.Add(planned);
         }
-        return plan;
+
+        foreach (var id in tombstoned.OrderBy(i => i.ToString("D"), StringComparer.Ordinal))
+        {
+            if (blockedKeys.Contains((SyncItemKind.Song, id)))
+                continue;
+            PlanDeletion(id, local, remote, conflicts, adds, deletions, claimsToShared, claimsToDevice);
+        }
+        return (adds, deletions);
+    }
+
+    /// <summary>
+    /// Tombstone arbitration for one song id: the latest valid deletion
+    /// governs. A live copy needs a TRUSTED change instant (sidecar date
+    /// whose first-party <c>sha256:</c> stamp matches the current chart
+    /// bytes) — anything else (no sidecar, opaque imported stamp, stale
+    /// stamp) is a conflict with zero side effects. A stale live copy
+    /// (&lt;= deletion instant) plans a reviewed soft-delete to Trash; a
+    /// strictly newer live copy is left and restored to the missing side
+    /// through the ordinary add path; two live copies both newer than the
+    /// tombstone fall back to the original equality/conflict rule. Every
+    /// side lacking the latest marker records it — a delete row carries its
+    /// own marker write, other sides get record-only rows. Tombstones are
+    /// never removed.
+    /// </summary>
+    private static void PlanDeletion(
+        Guid id, Inventory local, Inventory remote, List<FolderExchangeEntry> conflicts,
+        List<PlannedItem> adds, List<PlannedDeletion> deletions,
+        Dictionary<string, string> claimsToShared, Dictionary<string, string> claimsToDevice)
+    {
+        local.Deletions.TryGetValue(id, out var localDel);
+        remote.Deletions.TryGetValue(id, out var remoteDel);
+
+        // Latest wins; equal instants are the same deletion semantically.
+        var latest = localDel.File is null ? remoteDel
+            : remoteDel.File is null ? localDel
+            : remoteDel.Deletion.DeletedAtUtc > localDel.Deletion.DeletedAtUtc ? remoteDel
+            : localDel;
+        var markerBytes = SongDeletionCodec.Write(latest.Deletion);
+        var markerCanonical = LibraryFileLayout.SongsDirectory + "/" + SongDeletionCodec.FileName(id);
+
+        local.Items.TryGetValue((SyncItemKind.Song, id), out var localItem);
+        remote.Items.TryGetValue((SyncItemKind.Song, id), out var remoteItem);
+        var name = localItem?.Name ?? remoteItem?.Name ?? $"Deleted song {id:D}";
+
+        var localWhen = localItem is null ? (DateTimeOffset?)null : TrustedChangeUtc(localItem);
+        var remoteWhen = remoteItem is null ? (DateTimeOffset?)null : TrustedChangeUtc(remoteItem);
+        if ((localItem is not null && localWhen is null)
+            || (remoteItem is not null && remoteWhen is null))
+        {
+            conflicts.Add(new FolderExchangeEntry(SyncItemKind.Song, id, name,
+                FolderExchangeDirection.Conflict,
+                "This song has a deletion marker, but a live copy's change date cannot be verified — kept unchanged on both sides."));
+            return;
+        }
+
+        var localStale = localItem is not null && localWhen <= latest.Deletion.DeletedAtUtc;
+        var remoteStale = remoteItem is not null && remoteWhen <= latest.Deletion.DeletedAtUtc;
+        var localNeedsMarker = localDel.File is null || localDel.Deletion.DeletedAtUtc < latest.Deletion.DeletedAtUtc;
+        var remoteNeedsMarker = remoteDel.File is null || remoteDel.Deletion.DeletedAtUtc < latest.Deletion.DeletedAtUtc;
+
+        if (localStale)
+        {
+            deletions.Add(new PlannedDeletion(id, name, FolderExchangeDirection.DeleteOnDevice,
+                markerBytes, localDel.File?.Relative ?? markerCanonical, localDel.File?.Hash,
+                localNeedsMarker, localItem));
+            localNeedsMarker = false;
+        }
+        if (remoteStale)
+        {
+            deletions.Add(new PlannedDeletion(id, name, FolderExchangeDirection.DeleteOnSharedFolder,
+                markerBytes, remoteDel.File?.Relative ?? markerCanonical, remoteDel.File?.Hash,
+                remoteNeedsMarker, remoteItem));
+            remoteNeedsMarker = false;
+        }
+
+        if (localItem is not null && remoteItem is not null && !localStale && !remoteStale)
+        {
+            // Both live copies postdate the deletion — the original rule.
+            if (!SameItemBytes(localItem, remoteItem))
+                conflicts.Add(new FolderExchangeEntry(SyncItemKind.Song, id, name,
+                    FolderExchangeDirection.Conflict, ConflictWarning(localItem, remoteItem)));
+        }
+        else if (localItem is not null && remoteItem is null && !localStale)
+        {
+            // A strictly newer live copy restores to the missing side; the
+            // tombstone stays, protecting devices that saw the delete.
+            if (TryPlanAdd(localItem, remote.AllFiles, claimsToShared,
+                    FolderExchangeDirection.ToSharedFolder, conflicts) is { } planned)
+                adds.Add(planned);
+        }
+        else if (remoteItem is not null && localItem is null && !remoteStale)
+        {
+            if (TryPlanAdd(remoteItem, local.AllFiles, claimsToDevice,
+                    FolderExchangeDirection.ToDevice, conflicts) is { } planned)
+                adds.Add(planned);
+        }
+
+        if (localNeedsMarker)
+            deletions.Add(new PlannedDeletion(id, name, FolderExchangeDirection.RecordDeletionOnDevice,
+                markerBytes, localDel.File?.Relative ?? markerCanonical, localDel.File?.Hash,
+                WriteMarker: true, LiveItem: null));
+        if (remoteNeedsMarker)
+            deletions.Add(new PlannedDeletion(id, name, FolderExchangeDirection.RecordDeletionOnSharedFolder,
+                markerBytes, remoteDel.File?.Relative ?? markerCanonical, remoteDel.File?.Hash,
+                WriteMarker: true, LiveItem: null));
+    }
+
+    /// <summary>One-side item publishes to the other side — null (and a
+    /// recorded conflict) when a target path or file name blocks it.</summary>
+    private static PlannedItem? TryPlanAdd(
+        Item item, IReadOnlyDictionary<string, PortableFile> targetFiles,
+        Dictionary<string, string> claims, FolderExchangeDirection direction,
+        List<FolderExchangeEntry> conflicts)
+    {
+        string? blocked = null;
+        foreach (var file in item.Files)
+        {
+            var pathKey = file.Relative.Normalize(NormalizationForm.FormC);
+            if (targetFiles.TryGetValue(pathKey, out var existing)
+                && !string.Equals(existing.Hash, file.Hash, StringComparison.Ordinal))
+            {
+                blocked = $"'{file.Relative}' already exists on the other side with different content.";
+                break;
+            }
+            if (claims.TryGetValue(pathKey, out var claimed)
+                && !string.Equals(claimed, file.Hash, StringComparison.Ordinal))
+            {
+                blocked = $"Another exchanged item also needs '{file.Relative}' with different content.";
+                break;
+            }
+            if (!IsPortableLeafName(Path.GetFileName(file.Relative)))
+            {
+                blocked = $"'{file.Relative}' is not a portable file name.";
+                break;
+            }
+        }
+        if (blocked is not null)
+        {
+            conflicts.Add(new FolderExchangeEntry(item.Kind, item.Id, item.Name, FolderExchangeDirection.Conflict, blocked));
+            return null;
+        }
+        foreach (var file in item.Files)
+            claims[file.Relative.Normalize(NormalizationForm.FormC)] = file.Hash;
+        return new PlannedItem(item, direction);
+    }
+
+    /// <summary>The sidecar's recorded instant for tombstone arbitration —
+    /// STRICTER than the display label: only a first-party
+    /// <c>sha256:</c> stamp that still matches the item's current primary
+    /// bytes (<see cref="Item.Files"/> keeps the chart/setlist last) proves
+    /// the date belongs to this content. No sidecar, no date, an unreadable
+    /// sidecar, a stale first-party stamp, or an opaque imported stamp all
+    /// return null — the caller refuses rather than guesses. Filesystem
+    /// mtimes are never consulted.</summary>
+    private static DateTimeOffset? TrustedChangeUtc(Item item)
+    {
+        var canonical = (item.Kind == SyncItemKind.Song
+                ? LibraryFileLayout.SongsDirectory
+                : LibraryFileLayout.SetlistsDirectory)
+            + "/" + SyncItemMetadataCodec.FileName(item.Id);
+        foreach (var file in item.Files)
+        {
+            if (!file.Relative.Equals(canonical, StringComparison.OrdinalIgnoreCase))
+                continue;
+            SyncItemMetadata metadata;
+            try
+            {
+                metadata = SyncItemMetadataCodec.Read(file.Bytes, item.Kind, item.Id);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException)
+            {
+                return null;
+            }
+            if (metadata.ChangedAtUtc is not { } changed
+                || metadata.ContentFingerprint is not { } fingerprint
+                || !SyncItemMetadataCodec.IsContentStamp(fingerprint)
+                || !string.Equals(fingerprint,
+                    SyncItemMetadataCodec.StampForContent(item.Files[^1].Bytes), StringComparison.Ordinal))
+                return null;
+            return changed.ToUniversalTime();
+        }
+        return null;
     }
 
     /// <summary>Leaf names must be writable on both Windows and

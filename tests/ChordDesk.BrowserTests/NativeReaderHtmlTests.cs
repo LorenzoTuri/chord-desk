@@ -27,14 +27,15 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
     /// survives; state is read from window.chordDeskState instead.
     /// </summary>
     private async Task<IPage> OpenReaderAsync(SongDocument doc, int preferredPages, int width = 1400, int height = 800,
-        IReadOnlyDictionary<string, byte[]>? images = null, int transpose = 0, bool continuous = false)
+        IReadOnlyDictionary<string, byte[]>? images = null, int transpose = 0, bool continuous = false,
+        bool simplify = false)
     {
         var chart = SheetParser.ForDocument(doc, images);
         var html = ReaderEngine.BuildHtml(
             chart, doc.Metadata.Title, doc.Metadata.Artist, null,
             transpose: transpose, preferFlats: false, ChordNaming.Original,
             fontScale: 1.0, preferredPages, continuous: continuous,
-            subtitle: doc.Metadata.Subtitle);
+            subtitle: doc.Metadata.Subtitle, simplify: simplify);
         var page = await _fx.Browser.NewPageAsync(new BrowserNewPageOptions
         {
             ViewportSize = new ViewportSize { Width = width, Height = height },
@@ -682,5 +683,37 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
         Assert.Contains("comment-box", html);
         Assert.Contains("overflow-x: auto", html);            // notation CSS ships in print too
         Assert.Contains("color-scheme: only light", html);    // printed output stays light
+    }
+
+    [Fact]
+    public async Task Simplify_collapses_inline_and_grid_chords_then_transposes_tab_untouched()
+    {
+        var doc = Doc("Song", "Artist",
+            "{section: Verse}\n[Cmaj7]sing [Am7/G]along\n"
+            + "{start_of_grid}\n| Cmaj7 . Am7/G . |\n{end_of_grid}\n"
+            + "{start_of_tab}\nE|--0--3--|\n{end_of_tab}");
+        var page = await OpenReaderAsync(doc, preferredPages: 1, transpose: 2, simplify: true);
+        try
+        {
+            // inline + grid chords (document order) collapse to the bare
+            // root first, then transpose +2 — Cmaj7→D, Am7/G→Bm
+            var tokens = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll("
+                + "'.measure .chord-trigger')).map(b => b.dataset.chordToken))");
+            Assert.Equal("[\"D\",\"Bm\",\"D\",\"Bm\"]", tokens);
+            // the displayed glyphs match the triggers
+            var glyphs = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.measure .ch'))"
+                + ".map(c => c.textContent))");
+            Assert.Equal("[\"D\",\"Bm\",\"D\",\"Bm\"]", glyphs);
+            // the TAB literal is never re-tokenized — bars and fret text
+            // survive simplify AND transpose verbatim
+            Assert.Equal("E|--0--3--|", await page.EvaluateAsync<string>(
+                "document.querySelector('.measure .sheet-tab.sheet-notation span').textContent"));
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
     }
 }

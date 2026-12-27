@@ -46,7 +46,9 @@ internal sealed class WindowsExplorerChrome
 
     private readonly Wuxc.TabView _tabs;
     private readonly Wuxc.Grid _topBar;
+    private readonly Wuxc.Grid _navFrame;
     private readonly Wuxc.NavigationView _nav;
+    private readonly Wuxc.StackPanel _compactNav;
     private readonly Wuxc.NavigationViewItem _navLibrary;
     private readonly Wuxc.NavigationViewItem _navSetlists;
     private readonly Wuxc.NavigationViewItem _navImport;
@@ -56,10 +58,11 @@ internal sealed class WindowsExplorerChrome
     private bool _syncing;
 
     public Wux.FrameworkElement TopBar => _topBar;
-    public Wux.FrameworkElement Nav => _nav;
+    public Wux.FrameworkElement Nav => _navFrame;
 
     public const double TopBarHeight = 46;
     public const double PaneWidth = 240;
+    public const double CompactPaneWidth = 48;
 
     public event Action? NewChartRequested;
     public event Action? NewSetlistRequested;
@@ -73,6 +76,8 @@ internal sealed class WindowsExplorerChrome
     public event Action<Guid>? SetlistSelected;
     public event Action<object>? TabSelectRequested;
     public event Action<object>? TabCloseRequested;
+    /// <summary>The "Setlists" parent item itself — the overview pane.</summary>
+    public event Action? SetlistsOverviewSelected;
 
     public WindowsExplorerChrome()
     {
@@ -113,7 +118,6 @@ internal sealed class WindowsExplorerChrome
             Margin = new Wux.Thickness(4, 0, 8, 0),
         };
         buttons.Children.Add(newButton);
-        buttons.Children.Add(CompactButton(Wuxc.Symbol.Download, "Import", () => ImportRequested?.Invoke()));
         buttons.Children.Add(CompactButton(Wuxc.Symbol.Refresh, "Refresh", () => RefreshRequested?.Invoke()));
 
         // hamburger lives in the same row — the app title stays one row up
@@ -152,8 +156,8 @@ internal sealed class WindowsExplorerChrome
             IsBackButtonVisible = Wuxc.NavigationViewBackButtonVisible.Collapsed,
             OpenPaneLength = PaneWidth,
         };
-        // section header only — it must not take selected/hover visuals
-        _navSetlists.SelectsOnInvoked = false;
+        // the parent also selects — it opens the setlists overview while its
+        // children stay reachable in the expanded group
         _nav.MenuItems.Add(_navLibrary);
         _nav.MenuItems.Add(_navSetlists);
         _nav.MenuItems.Add(_navImport);
@@ -163,7 +167,36 @@ internal sealed class WindowsExplorerChrome
         _nav.SelectionChanged += OnNavSelectionChanged;
         _nav.SelectedItem = _navLibrary;
         _navSetlists.IsExpanded = true;
+
+        // explicit compact rail — a pane-only host renders LeftCompact
+        // blank, so the collapsed sidebar is a real StackPanel of the same
+        // destinations, toggled by SetSidebarExpanded
+        _compactNav = new Wuxc.StackPanel
+        {
+            Orientation = Wuxc.Orientation.Vertical,
+            Spacing = 2,
+            Padding = new Wux.Thickness(2, 4, 2, 4),
+            Visibility = Wux.Visibility.Collapsed,
+        };
+        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Library, "Library", () => LibrarySelected?.Invoke()));
+        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.List, "Setlists", () => SetlistsOverviewSelected?.Invoke()));
+        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Download, "Import", () => ImportRequested?.Invoke()));
+        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Repair, "Tools", () => ToolsRequested?.Invoke()));
+        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Sync, "Sync", () => SyncRequested?.Invoke()));
+        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Setting, "Settings", () => SettingsRequested?.Invoke()));
+
+        _navFrame = new Wuxc.Grid();
+        _navFrame.Children.Add(_nav);
+        _navFrame.Children.Add(_compactNav);
         ApplyTheme(Application.Current?.RequestedTheme ?? AppTheme.Light);
+    }
+
+    /// <summary>Expanded shows the full NavigationView; collapsed swaps in the
+    /// compact icon rail — the host column narrows to <see cref="CompactPaneWidth"/>.</summary>
+    public void SetSidebarExpanded(bool expanded)
+    {
+        _nav.Visibility = expanded ? Wux.Visibility.Visible : Wux.Visibility.Collapsed;
+        _compactNav.Visibility = expanded ? Wux.Visibility.Collapsed : Wux.Visibility.Visible;
     }
 
     /// <summary>Switches the WinUI chrome between its light and dark
@@ -178,7 +211,9 @@ internal sealed class WindowsExplorerChrome
         var chrome = theme == AppTheme.Dark ? ChromeBrushDark : ChromeBrushLight;
         _topBar.Background = chrome;
         _tabs.Background = chrome;
-        _nav.Background = theme == AppTheme.Dark ? NavBrushDark : NavBrushLight;
+        var navBrush = theme == AppTheme.Dark ? NavBrushDark : NavBrushLight;
+        _nav.Background = navBrush;
+        _navFrame.Background = navBrush; // the compact rail shows the frame
     }
 
     private static Wuxc.NavigationViewItem NavItem(string text, Wuxc.Symbol icon, object tag) =>
@@ -201,6 +236,7 @@ internal sealed class WindowsExplorerChrome
             LabelPosition = Wuxc.CommandBarLabelPosition.Collapsed,
         };
         Wuxc.ToolTipService.SetToolTip(b, label);
+        Wux.Automation.AutomationProperties.SetName(b, label);
         if (action is not null)
             b.Click += (_, _) => action();
         return b;
@@ -220,13 +256,12 @@ internal sealed class WindowsExplorerChrome
         switch ((e.SelectedItem as Wuxc.NavigationViewItem)?.Tag)
         {
             case { } t when ReferenceEquals(t, LibraryTag): LibrarySelected?.Invoke(); break;
+            case { } t when ReferenceEquals(t, SetlistsParentTag): SetlistsOverviewSelected?.Invoke(); break;
             case { } t when ReferenceEquals(t, ImportTag): ImportRequested?.Invoke(); break;
             case { } t when ReferenceEquals(t, ToolsTag): ToolsRequested?.Invoke(); break;
             case { } t when ReferenceEquals(t, SyncTag): SyncRequested?.Invoke(); break;
             case { } t when ReferenceEquals(t, SettingsTag): SettingsRequested?.Invoke(); break;
             case Guid id: SetlistSelected?.Invoke(id); break;
-            // the expandable parent is a section header — selecting it alone
-            // doesn't navigate
         }
     }
 
@@ -335,6 +370,7 @@ internal sealed class WindowsExplorerChrome
             _nav.SelectedItem = destination switch
             {
                 "library" => _navLibrary,
+                "setlists" => _navSetlists,
                 "import" => _navImport,
                 "tools" => _navTools,
                 "sync" => _navSync,

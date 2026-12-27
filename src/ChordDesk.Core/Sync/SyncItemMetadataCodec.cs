@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using ChordDesk.Core.Songs;
 
 namespace ChordDesk.Core.Sync;
 
@@ -32,6 +33,10 @@ public static class SyncItemMetadataCodec
     public const int MaxBytes = 64 * 1024;
 
     private const int MaxFingerprintLength = 256;
+
+    /// <summary>At most the companion files a chart can reference: 8 images
+    /// + 2 audio attachments.</summary>
+    public const int MaxResources = 10;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -98,6 +103,8 @@ public static class SyncItemMetadataCodec
         if (metadata.ContentFingerprint is { } fingerprint
             && (string.IsNullOrWhiteSpace(fingerprint) || fingerprint.Length > MaxFingerprintLength))
             throw new ArgumentException($"ContentFingerprint must be nonblank and at most {MaxFingerprintLength} characters.", nameof(metadata));
+        if (!IsValidResources(metadata.Kind, metadata.Resources, out var resourceError))
+            throw new ArgumentException(resourceError, nameof(metadata));
 
         var dto = new MetadataDto
         {
@@ -108,6 +115,7 @@ public static class SyncItemMetadataCodec
             ChangedAtUtc = metadata.ChangedAtUtc?.ToUniversalTime(),
             ContentFingerprint = metadata.ContentFingerprint,
             Properties = metadata.Properties is null ? null : new Dictionary<string, JsonElement>(metadata.Properties),
+            Resources = metadata.Resources?.ToArray(),
         };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(dto, JsonOptions);
         if (bytes.Length == 0 || bytes.Length > MaxBytes)
@@ -157,12 +165,51 @@ public static class SyncItemMetadataCodec
         if (dto.ContentFingerprint is { } fingerprint
             && (string.IsNullOrWhiteSpace(fingerprint) || fingerprint.Length > MaxFingerprintLength))
             throw new InvalidDataException($"The sidecar fingerprint must be nonblank and at most {MaxFingerprintLength} characters.");
+        if (!IsValidResources(kind, dto.Resources, out var resourceError))
+            throw new InvalidDataException($"The sidecar resources are invalid: {resourceError}");
 
         IReadOnlyDictionary<string, JsonElement>? properties = dto.Properties is null
             ? null
             : new ReadOnlyDictionary<string, JsonElement>(dto.Properties);
         return new SyncItemMetadata(
-            kind, itemId, dto.ChangedAtUtc?.ToUniversalTime(), dto.ContentFingerprint, properties);
+            kind, itemId, dto.ChangedAtUtc?.ToUniversalTime(), dto.ContentFingerprint, properties,
+            dto.Resources?.ToList());
+    }
+
+    /// <summary>The resources contract — songs only, at most
+    /// <see cref="MaxResources"/> case-insensitively distinct names, each a
+    /// safe PNG or MP3 attachment leaf.</summary>
+    private static bool IsValidResources(
+        SyncItemKind kind, IReadOnlyList<string>? resources, out string error)
+    {
+        error = string.Empty;
+        if (resources is null)
+            return true;
+        if (kind != SyncItemKind.Song)
+        {
+            error = "Resources are only valid for songs.";
+            return false;
+        }
+        if (resources.Count > MaxResources)
+        {
+            error = $"At most {MaxResources} resource names are allowed.";
+            return false;
+        }
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in resources)
+        {
+            if (name is null || !ChordProImageReference.IsSafeFileName(name) && !SongAudioReference.IsSafeFileName(name))
+            {
+                error = $"'{name}' is not a safe resource leaf name.";
+                return false;
+            }
+            if (!seen.Add(name))
+            {
+                error = $"Duplicate resource name '{name}'.";
+                return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>The single seam that maps what was read onto a supported
@@ -207,5 +254,6 @@ public static class SyncItemMetadataCodec
         public DateTimeOffset? ChangedAtUtc { get; set; }
         public string? ContentFingerprint { get; set; }
         public Dictionary<string, JsonElement>? Properties { get; set; }
+        public string[]? Resources { get; set; }
     }
 }

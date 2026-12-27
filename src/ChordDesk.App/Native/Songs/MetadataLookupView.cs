@@ -17,6 +17,7 @@ internal sealed class MetadataLookupView : WorkspaceTaskView
 
     private readonly ActivityIndicator _spinner = new() { IsRunning = false, IsVisible = false };
     private readonly Label _status = new() { IsVisible = false };
+    private readonly Button _retry = new() { Text = "Retry" };
     private readonly VerticalStackLayout _results = new() { Spacing = 4 };
     private readonly VerticalStackLayout _applyPanel = new() { Spacing = 4, IsVisible = false };
     private RecordingSuggestion? _choice;
@@ -37,13 +38,14 @@ internal sealed class MetadataLookupView : WorkspaceTaskView
 
         var close = new Button { Text = "Close", IsVisible = !IsTabbed };
         close.Clicked += (_, _) => _ = CloseTaskAsync();
+        _retry.Clicked += async (_, _) => await FindAsync();
         var scroll = new ScrollView
         {
             Content = new VerticalStackLayout
             {
                 Spacing = 6,
                 Padding = 12,
-                Children = { new Label { Text = $"Candidates for “{title}”{(_artist is { } a ? $" — {a}" : "")}" }, _spinner, _status, _results, _applyPanel },
+                Children = { new Label { Text = $"Candidates for “{title}”{(_artist is { } a ? $" — {a}" : "")}" }, _spinner, _status, _retry, _results, _applyPanel },
             },
         };
         // sticky footer — Close stays reachable at any scroll position
@@ -57,14 +59,23 @@ internal sealed class MetadataLookupView : WorkspaceTaskView
         _ = FindAsync();
     }
 
+    /// <summary>One lookup at a time — Retry stays visible but is disabled
+    /// while busy. Every attempt first clears the stale results/panel.</summary>
     private async Task FindAsync()
     {
+        if (_cts is not null)
+            return;
+        _results.Children.Clear();
+        _applyPanel.Children.Clear();
+        _applyPanel.IsVisible = false;
+        _choice = null;
+        _status.IsVisible = false;
         _cts = new CancellationTokenSource();
         _spinner.IsRunning = _spinner.IsVisible = true;
+        _retry.IsEnabled = false;
         try
         {
             var results = await _f.Metadata.FindAsync(_title, _artist, _cts.Token);
-            _spinner.IsRunning = _spinner.IsVisible = false;
             if (results.Count == 0)
             {
                 Show("No recordings matched that title/artist.");
@@ -88,8 +99,15 @@ internal sealed class MetadataLookupView : WorkspaceTaskView
         }
         catch (Exception ex)
         {
-            _spinner.IsRunning = _spinner.IsVisible = false;
             Show($"Lookup failed: {ex.Message}");
+        }
+        finally
+        {
+            _spinner.IsRunning = _spinner.IsVisible = false;
+            var cts = _cts;
+            _cts = null;
+            cts?.Dispose();
+            _retry.IsEnabled = true;
         }
     }
 

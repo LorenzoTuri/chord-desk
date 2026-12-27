@@ -242,11 +242,11 @@ internal sealed class FolderExchangeView : ContentView
         _planRoot = root;
         _planParent = parent;
         RenderPlan(plan);
-        var adds = plan.Entries.Count(e => e.Direction != FolderExchangeDirection.Conflict);
+        var changes = plan.Entries.Count(e => e.Direction != FolderExchangeDirection.Conflict);
         var conflicts = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.Conflict);
-        Show(adds == 0 && conflicts == 0
+        Show(changes == 0 && conflicts == 0
             ? $"{plan.DestinationPath} — nothing new to exchange."
-            : $"{plan.DestinationPath} — {adds} item(s) to add, {conflicts} conflict(s) kept as-is.");
+            : $"{plan.DestinationPath} — {changes} change(s) staged, {conflicts} conflict(s) kept as-is.");
     }
 
     private void RenderPlan(IFolderExchangePreview plan)
@@ -258,6 +258,10 @@ internal sealed class FolderExchangeView : ContentView
             {
                 FolderExchangeDirection.ToSharedFolder => "ADD TO SHARED",
                 FolderExchangeDirection.ToDevice => "ADD TO DEVICE",
+                FolderExchangeDirection.DeleteOnSharedFolder => "REMOVE FROM SHARED FOLDER",
+                FolderExchangeDirection.DeleteOnDevice => "REMOVE FROM DEVICE",
+                FolderExchangeDirection.RecordDeletionOnSharedFolder => "SEND DELETION TO SHARED FOLDER",
+                FolderExchangeDirection.RecordDeletionOnDevice => "RECORD DELETION ON DEVICE",
                 _ => "CONFLICT",
             };
             var text = $"{kind} — {entry.Name}"
@@ -289,13 +293,22 @@ internal sealed class FolderExchangeView : ContentView
 
         var toShared = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToSharedFolder);
         var toDevice = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToDevice);
+        var delShared = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.DeleteOnSharedFolder);
+        var delDevice = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.DeleteOnDevice);
+        var recShared = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.RecordDeletionOnSharedFolder);
+        var recDevice = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.RecordDeletionOnDevice);
         var conflicts = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.Conflict);
+        var message =
+            (toShared + toDevice > 0
+                ? $"Add {toShared} item(s) to {plan.DestinationPath} and {toDevice} item(s) to this device. " : "")
+            + (delShared + delDevice > 0
+                ? $"Move {delShared + delDevice} outdated copy(ies) to Trash — {delShared} in the shared folder, {delDevice} on this device. Exclusive attachments go along; files other charts still use stay. " : "")
+            + (recShared + recDevice > 0
+                ? $"Record {recShared + recDevice} deletion marker(s) — {recShared} in the shared folder, {recDevice} on this device. " : "")
+            + (conflicts > 0 ? $"{conflicts} conflict(s) stay untouched on both sides. " : "")
+            + "Nothing is overwritten or permanently deleted — removals land in Trash.";
         var confirmed = await _dialogOwner.DisplayAlertAsync(
-            "Apply folder exchange?",
-            $"Add {toShared} item(s) to {plan.DestinationPath} and {toDevice} item(s) to this device."
-            + (conflicts > 0 ? $" {conflicts} conflict(s) stay untouched on both sides." : "")
-            + " Nothing is replaced or deleted.",
-            "Apply", "Cancel");
+            "Apply folder exchange?", message, "Apply", "Cancel");
         if (!confirmed)
             return;
         cancellationToken.ThrowIfCancellationRequested();
@@ -309,7 +322,7 @@ internal sealed class FolderExchangeView : ContentView
         try
         {
             var written = await _f.Session.ApplyFolderExchangeAsync(plan, cancellationToken);
-            Show($"Applied — {written} item(s) added. Run Preview exchange again to continue.");
+            Show($"Applied — {written} change(s). Run Preview exchange again to continue.");
         }
         finally
         {

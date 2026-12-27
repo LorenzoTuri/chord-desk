@@ -1,4 +1,6 @@
+using ChordDesk.App.Features.Settings;
 using ChordDesk.Core.Import;
+using Microsoft.Maui.Controls.Shapes;
 
 namespace ChordDesk.App.Native.Import;
 
@@ -22,9 +24,20 @@ internal sealed class NativeImportView : ContentView
 #endif
 
     private readonly NativeWorkspaceFeatures _f;
-    private readonly Action<ImportDraft> _openDraft;
+    private readonly Action<ImportDraft, Action> _openDraft;
     private readonly Page _dialogOwner;
-    private readonly CheckBox _includeChords = new() { IsChecked = true };
+    private readonly CheckBox _includeChords = new()
+    {
+        IsChecked = true,
+        WidthRequest = 36,
+        MinimumWidthRequest = 0, // the WinUI box carries an implicit min width — hold the cell at 36
+        HorizontalOptions = LayoutOptions.Start,
+        VerticalOptions = LayoutOptions.Center,
+    };
+    private readonly Grid _body = new();
+    private readonly VerticalStackLayout _fields = new();
+    private Border? _options;
+    private bool _optionsStacked;
     private readonly Entry _url = new() { Placeholder = "https://…" };
     private readonly Editor _pasted = new()
     {
@@ -51,11 +64,12 @@ internal sealed class NativeImportView : ContentView
     private CancellationTokenSource? _fetchCts;
     private CancellationTokenSource? _fileCts;
     private CancellationTokenSource? _searchCts;
+    private readonly ColumnDefinition _optionsColumn = new(new GridLength(200));
     private int _searchSerial;
     private bool _fileBusy;
     private bool _detached;
 
-    public NativeImportView(NativeWorkspaceFeatures features, Action<ImportDraft> openDraft, Page dialogOwner)
+    public NativeImportView(NativeWorkspaceFeatures features, Action<ImportDraft, Action> openDraft, Page dialogOwner)
     {
         _f = features;
         _openDraft = openDraft;
@@ -81,47 +95,131 @@ internal sealed class NativeImportView : ContentView
             CancelPending(); // in-flight pick/read must not deliver after navigation
         };
 
-        Content = new ScrollView
+        // options rail — a themed card right of the fields; on thin screens
+        // it narrows beside them rather than sinking under the keyboard
+        // the checkbox keeps a fixed 36 dp cell — a HorizontalStackLayout
+        // lets the WinUI box's implicit minimum stretch the row; a Grid
+        // pins it and lets the label wrap beside it
+        var includeRow = new Grid
         {
+            ColumnSpacing = 6,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition(new GridLength(36)),
+                new ColumnDefinition(GridLength.Star),
+            },
+        };
+        includeRow.Add(_includeChords, 0, 0);
+        includeRow.Add(new Label
+        {
+            Text = "Include chords",
+            VerticalTextAlignment = TextAlignment.Center,
+            LineBreakMode = LineBreakMode.WordWrap,
+        }, 1, 0);
+
+        var options = new Border
+        {
+            StrokeShape = new RoundRectangle { CornerRadius = 8 },
+            StrokeThickness = 1,
+            Padding = new Thickness(12, 10),
+            Margin = new Thickness(0, 0, 0, 8),
+            VerticalOptions = LayoutOptions.Start,
             Content = new VerticalStackLayout
             {
-                Spacing = 8,
-                Padding = 12,
+                Spacing = 6,
                 Children =
                 {
-                    new HorizontalStackLayout
-                    {
-                        Spacing = 6,
-                        Children =
-                        {
-                            _includeChords,
-                            new Label { Text = "Include chords", VerticalTextAlignment = TextAlignment.Center },
-                        },
-                    },
-                    new Label { Text = "Uncheck to import lyrics without chords — applies to every path below (search/URL, paste, files/ZIPs); source files stay untouched.", FontSize = 12, Opacity = 0.6 },
-                    new Label { Text = "Search accordiespartiti.it", FontAttributes = FontAttributes.Bold },
-                    new Label { Text = "Finds song pages on accordiespartiti.it only — picking a result just fills the URL above; nothing is imported until you press Import.", FontSize = 12, Opacity = 0.6 },
-                    _searchQuery,
-                    new HorizontalStackLayout { Spacing = 6, Children = { _search, _searchCancel } },
-                    _searchStatus,
-                    _searchResults,
-                    new Label { Text = "From a URL", FontAttributes = FontAttributes.Bold },
-                    new Label { Text = "Public HTTPS pages only — no credentials, assets or scripts are fetched. ultimate-guitar.com requires pasting instead.", FontSize = 12, Opacity = 0.6 },
-                    _url,
-                    new HorizontalStackLayout { Spacing = 6, Children = { _import, _cancel } },
-                    new Label { Text = "Paste text", FontAttributes = FontAttributes.Bold },
-                    new Label { Text = "ChordPro, aligned chord-over-lyrics, or plain lyrics. Add the source URL above to keep provenance.", FontSize = 12, Opacity = 0.6 },
-                    _pasted,
-                    _paste,
-                    new Label { Text = "From files", FontAttributes = FontAttributes.Bold },
-                    new Label { Text = ".cho / .chopro / .pro / .crd charts or a .zip of charts, up to 100 files at 2 MiB each — text only; archive images and setlists are not imported. Pick a companion *.metadata.json beside a chart to carry its saved properties. One chart opens in the editor; several stage below for review and an explicit save.", FontSize = 12, Opacity = 0.6 },
-                    new HorizontalStackLayout { Spacing = 6, Children = { _file, _saveReady } },
-                    _batchRows,
-                    _fileMessage,
-                    _message,
+                    new Label { Text = "Options", FontAttributes = FontAttributes.Bold },
+                    includeRow,
+                    new Label { Text = "Uncheck to import lyrics without chords — applies to every import path; source files stay untouched.", FontSize = 12, Opacity = 0.6 },
                 },
             },
         };
+        _options = options;
+        options.SetAppThemeColor(VisualElement.BackgroundColorProperty,
+            Color.FromArgb(AppPalette.ListRestLight), Color.FromArgb(AppPalette.ListRestDark));
+        options.SetAppTheme<Brush>(Border.StrokeProperty,
+            new SolidColorBrush(Color.FromArgb(AppPalette.BorderLight)),
+            new SolidColorBrush(Color.FromArgb(AppPalette.ListBorderDark)));
+
+        var fields = _fields;
+        fields.Spacing = 8;
+        fields.Children.Clear();
+        foreach (var child in new View[]
+        {
+            new Label { Text = "Search accordiespartiti.it", FontAttributes = FontAttributes.Bold },
+            new Label { Text = "Finds song pages on accordiespartiti.it only — picking a result imports it straight away.", FontSize = 12, Opacity = 0.6 },
+            _searchQuery,
+            new HorizontalStackLayout { Spacing = 6, Children = { _search, _searchCancel } },
+            _searchStatus,
+            _searchResults,
+            new Label { Text = "From a URL", FontAttributes = FontAttributes.Bold },
+            new Label { Text = "Public HTTPS pages only — no credentials, assets or scripts are fetched. ultimate-guitar.com requires pasting instead.", FontSize = 12, Opacity = 0.6 },
+            _url,
+            new HorizontalStackLayout { Spacing = 6, Children = { _import, _cancel } },
+            new Label { Text = "Paste text", FontAttributes = FontAttributes.Bold },
+            new Label { Text = "ChordPro, aligned chord-over-lyrics, or plain lyrics. Add the source URL above to keep provenance.", FontSize = 12, Opacity = 0.6 },
+            _pasted,
+            _paste,
+            new Label { Text = "From files", FontAttributes = FontAttributes.Bold },
+            new Label { Text = ".cho / .chopro / .pro / .crd charts or a .zip of charts, up to 100 files at 2 MiB each — text only; archive images and setlists are not imported. Pick a companion *.metadata.json beside a chart to carry its saved properties. One chart opens in the editor; several stage below for review and an explicit save.", FontSize = 12, Opacity = 0.6 },
+            new HorizontalStackLayout { Spacing = 6, Children = { _file, _saveReady } },
+            _batchRows,
+            _fileMessage,
+            _message,
+        })
+            fields.Children.Add(child);
+
+        var body = _body;
+        body.Padding = 12;
+        body.ColumnSpacing = 12;
+        body.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
+        body.ColumnDefinitions.Add(_optionsColumn);
+        body.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        body.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        body.Add(fields, 0, 0);
+        body.Add(options, 1, 0);
+        Content = new ScrollView { Content = body };
+
+        // rail beside the fields when width allows — under 400 dp the card
+        // stacks full-width on top instead of shrinking past usefulness;
+        // only a real threshold crossing mutates the layout
+        SizeChanged += (_, _) => ApplyImportLayout(Width);
+    }
+
+    private void ApplyImportLayout(double width)
+    {
+        if (width <= 0 || _options is null)
+            return;
+        var stacked = width < 400;
+        if (stacked != _optionsStacked)
+        {
+            _optionsStacked = stacked;
+            if (stacked)
+            {
+                Grid.SetRow(_options, 0);
+                Grid.SetColumn(_options, 0);
+                Grid.SetColumnSpan(_options, 2);
+                Grid.SetRow(_fields, 1);
+                Grid.SetColumn(_fields, 0);
+                Grid.SetColumnSpan(_fields, 2);
+            }
+            else
+            {
+                Grid.SetRow(_fields, 0);
+                Grid.SetColumn(_fields, 0);
+                Grid.SetColumnSpan(_fields, 1);
+                Grid.SetRow(_options, 0);
+                Grid.SetColumn(_options, 1);
+                Grid.SetColumnSpan(_options, 1);
+            }
+        }
+        if (!stacked)
+        {
+            var rail = width < 560 ? 136 : 200;
+            if (_optionsColumn.Width.Value != rail)
+                _optionsColumn.Width = new GridLength(rail);
+        }
     }
 
     private Uri? TrySourceUrl() =>
@@ -141,6 +239,8 @@ internal sealed class NativeImportView : ContentView
 
     private async Task ImportUrlAsync()
     {
+        if (_fetchCts is not null)
+            return; // one fetch in flight — re-entry is a no-op
         SetMessage(null);
         if (TrySourceUrl() is not { } uri)
         {
@@ -176,6 +276,9 @@ internal sealed class NativeImportView : ContentView
             _import.Text = "Import";
             _import.IsEnabled = true;
             _cancel.IsVisible = false;
+            var cts = _fetchCts;
+            _fetchCts = null;
+            cts?.Dispose();
         }
     }
 
@@ -423,15 +526,38 @@ internal sealed class NativeImportView : ContentView
     /// so a late result can't steal the pane.</summary>
     public void CancelPending()
     {
-        _fetchCts?.Cancel();
-        _fetchCts = null;
+        var fetch = _fetchCts;
+        _fetchCts = null; // frees the one-in-flight guard; the fetch still unwinds on the token
+        fetch?.Cancel();
+        fetch?.Dispose();
         _fileCts?.Cancel();
         _searchCts?.Cancel();
         _searchCts = null;
         _searchSerial++; // any late completion is stale
     }
 
-    private void Deliver(ImportDraft draft) => _openDraft(draft);
+    /// <summary>Hands the draft to the host. The on-saved callback retires
+    /// only what still holds the draft's captured text — anything typed
+    /// while the editor was open is the user's, not the draft's.</summary>
+    private void Deliver(ImportDraft draft)
+    {
+        var url = _url.Text;
+        var paste = _pasted.Text;
+        var query = _searchQuery.Text;
+        _openDraft(draft, () =>
+        {
+            if (string.Equals(_url.Text, url, StringComparison.Ordinal))
+                _url.Text = string.Empty;
+            if (string.Equals(_pasted.Text, paste, StringComparison.Ordinal))
+                _pasted.Text = string.Empty;
+            if (string.Equals(_searchQuery.Text, query, StringComparison.Ordinal))
+                _searchQuery.Text = string.Empty;
+            _searchResults.Children.Clear();
+            SetSearchStatus(null);
+            SetMessage(null);
+            SetFileMessage(null);
+        });
+    }
 
     // ---- source search (accordiespartiti.it — labeled, link-fill only) ----
 
@@ -477,13 +603,13 @@ internal sealed class NativeImportView : ContentView
                 var pick = new Button { Opacity = 0, BackgroundColor = Colors.Transparent };
                 SemanticProperties.SetDescription(pick, $"Use link {result.Url}");
                 var captured = result;
-                pick.Clicked += (_, _) => PickResult(captured);
+                pick.Clicked += async (_, _) => await PickResultAsync(captured);
                 var cell = new Grid();
                 cell.Children.Add(row);
                 cell.Children.Add(pick);
                 _searchResults.Children.Add(cell);
             }
-            SetSearchStatus($"{results.Count} result(s) — picking one fills the URL field above.");
+            SetSearchStatus($"{results.Count} result(s) — picking one imports it.");
         }
         catch (OperationCanceledException)
         {
@@ -506,14 +632,16 @@ internal sealed class NativeImportView : ContentView
         }
     }
 
-    /// <summary>A picked result only fills the URL — never imports — and the
-    /// results list folds away so the Import button is back in view.</summary>
-    private void PickResult(SheetSearchResult result)
+    /// <summary>A picked result fills the URL and goes straight through the
+    /// normal fetch path — the results fold away first.</summary>
+    private async Task PickResultAsync(SheetSearchResult result)
     {
+        if (_fetchCts is not null)
+            return; // a fetch is already in flight
         _searchResults.Children.Clear();
         SetSearchStatus(null);
         _url.Text = result.Url.ToString();
-        _url.Focus();
+        await ImportUrlAsync();
     }
 
     private void SetSearchStatus(string? text)

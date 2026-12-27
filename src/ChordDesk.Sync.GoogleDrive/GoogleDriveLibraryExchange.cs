@@ -9,14 +9,15 @@ namespace ChordDesk.Sync.GoogleDrive;
 /// <summary>
 /// Google Drive ZIP exchange: the single accessible <c>ChordDesk.zip</c> is
 /// downloaded into a fresh private workspace, unpacked through the archive
-/// pipeline, and planned with the same add-only filesystem provider used by
+/// pipeline, and planned with the same reviewed filesystem provider used by
 /// the shared-folder exchange — the staged copy is the "remote" side.
-/// Apply replays the reviewed plan, then uploads the MERGED staging
-/// directory (never the whole local library) back to the same file, bound
-/// by id + version + strong ETag. Remote-only content that conflicts with
-/// the local copy is preserved on both sides — no song or setlist copy is
-/// ever replaced, deleted, or trashed; the merged ZIP writes back as a new
-/// revision of the same file, and no remote write is ever retried.
+/// Apply replays the reviewed plan (including tombstone records and
+/// soft-deletes of stale copies, which move to the staging Trash and never
+/// reach the uploaded archive), then uploads the MERGED staging directory
+/// (never the whole local library) back to the same file, bound by
+/// id + version + strong ETag. Remote-only content that conflicts with the
+/// local copy is preserved on both sides; the merged ZIP writes back as a
+/// new revision of the same file, and no remote write is ever retried.
 ///
 /// The workspace exists only for one preview's lifetime: created per call
 /// under the caller's app-private parent, deleted by the preview's Dispose
@@ -151,7 +152,10 @@ internal sealed class GoogleDriveLibraryExchange : IDriveLibraryExchange
             // exchange marker; the user's repository stays read-only here.
             var staged = await _stagedExchange.PreviewStagedFolderExchangeAsync(
                 storage, workspace, cancellationToken);
-            var outbound = staged.Entries.Count(e => e.Direction == FolderExchangeDirection.ToSharedFolder);
+            var outbound = staged.Entries.Count(e => e.Direction
+                is FolderExchangeDirection.ToSharedFolder
+                or FolderExchangeDirection.DeleteOnSharedFolder
+                or FolderExchangeDirection.RecordDeletionOnSharedFolder);
 
             if (remote is not null && outbound > 0)
             {
@@ -232,24 +236,30 @@ internal sealed class GoogleDriveLibraryExchange : IDriveLibraryExchange
                 "The signed-in Drive account changed since the preview — run Preview exchange again.");
         await RequireSameRemoteAsync(plan, token, cancellationToken);
 
-        var outbound = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToSharedFolder);
-        var inbound = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToDevice);
+        var outbound = plan.Entries.Count(e => e.Direction
+            is FolderExchangeDirection.ToSharedFolder
+            or FolderExchangeDirection.DeleteOnSharedFolder
+            or FolderExchangeDirection.RecordDeletionOnSharedFolder);
+        var inbound = plan.Entries.Count(e => e.Direction
+            is FolderExchangeDirection.ToDevice
+            or FolderExchangeDirection.DeleteOnDevice
+            or FolderExchangeDirection.RecordDeletionOnDevice);
         if (outbound > 0 && plan.UploadBlocked is { } blocked)
             throw new InvalidOperationException(blocked + " Nothing was changed.");
         if (outbound > 0 && plan.ArchiveExists && plan.StrongEtag is null)
             throw new InvalidOperationException(
                 "The remote archive cannot be updated safely — run Preview exchange again. Nothing was changed.");
 
-        var added = await _folderExchange.ApplyFolderExchangeAsync(storage, plan.StagedPreview, cancellationToken);
+        var changed = await _folderExchange.ApplyFolderExchangeAsync(storage, plan.StagedPreview, cancellationToken);
 
         // Inbound-only plans never rewrite the remote ZIP.
         if (outbound == 0)
-            return new DriveExchangeResult(added, Uploaded: false);
+            return new DriveExchangeResult(changed, Uploaded: false);
 
-        // `added` counts BOTH directions of the staged merge — the warning
+        // `changed` counts BOTH directions of the staged merge — the warning
         // wording below must only claim what actually landed on this device.
         var prefix = inbound > 0
-            ? $"{inbound} item(s) were added to this device, but the Drive upload did not complete"
+            ? $"{inbound} change(s) were applied to this device, but the Drive upload did not complete"
             : "The Drive upload did not complete";
 
         // The merged staging directory is packaged — remote-only conflicting
@@ -266,7 +276,7 @@ internal sealed class GoogleDriveLibraryExchange : IDriveLibraryExchange
             var length = new FileInfo(packagePath).Length;
             if (length <= 0 || length > DriveExchangeClient.MaxArchiveBytes)
             {
-                return new DriveExchangeResult(added, Uploaded: false,
+                return new DriveExchangeResult(changed, Uploaded: false,
                     prefix + " — the merged archive exceeds the upload size limit. Run Preview exchange again.");
             }
 
@@ -283,7 +293,7 @@ internal sealed class GoogleDriveLibraryExchange : IDriveLibraryExchange
             {
                 await _exchange.CreateArchiveAsync(packagePath, token, cancellationToken);
             }
-            return new DriveExchangeResult(added, Uploaded: true);
+            return new DriveExchangeResult(changed, Uploaded: true);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException
             or InvalidOperationException or OperationCanceledException or ArgumentException
@@ -293,7 +303,7 @@ internal sealed class GoogleDriveLibraryExchange : IDriveLibraryExchange
             // re-preview; no rollback, no remote deletion, no retry.
             if (ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized })
                 _session.Invalidate(token); // the grant died inside the operation — the next preview re-auths
-            return new DriveExchangeResult(added, Uploaded: false,
+            return new DriveExchangeResult(changed, Uploaded: false,
                 prefix + $" — {UploadReason(ex)}"
                 + " Run Preview exchange again to see the remote state before retrying.");
         }

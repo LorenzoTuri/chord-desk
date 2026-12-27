@@ -35,6 +35,13 @@ public sealed record SongMetadata
     public int? DurationSeconds { get; init; }
     public string? Notes { get; init; }
     public string? SourceUrl { get; init; }
+    /// <summary>Saved name of the synced "original" MP3 attachment —
+    /// <c>audio-&lt;guidN&gt;.mp3</c> beside the chart, or null. Only
+    /// <see cref="SongAudioReference.IsSafeFileName"/> names are honored.</summary>
+    public string? OriginalAudio { get; init; }
+    /// <summary>Saved name of the synced "recorded" MP3 attachment —
+    /// same rules as <see cref="OriginalAudio"/>.</summary>
+    public string? RecordedAudio { get; init; }
     public IReadOnlyList<string> Credits { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> Tags { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> Composers { get; init; } = Array.Empty<string>();

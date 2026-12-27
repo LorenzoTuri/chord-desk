@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using ChordDesk.Core.Library;
 using ChordDesk.Core.Setlists;
 using ChordDesk.Core.Songs;
@@ -36,6 +37,14 @@ public class ArchiveTests
 
     private static MemoryStream MakeZipWithMarker(params (string Name, string Content)[] entries) =>
         MakeZip(new[] { ("library.json", "{\"version\":1}\n") }.Concat(entries).ToArray());
+
+    private static byte[] ReadEntry(ZipArchive zip, string name)
+    {
+        var entry = zip.GetEntry(name) ?? throw new Xunit.Sdk.XunitException($"missing entry {name}");
+        using var reader = new MemoryStream();
+        entry.Open().CopyTo(reader);
+        return reader.ToArray();
+    }
 
     private static void CleanSiblings(TempLibrary lib)
     {
@@ -131,8 +140,65 @@ public class ArchiveTests
         var names = zip.Entries.Select(e => e.FullName).ToList();
         Assert.Contains("library.json", names);
         // *.metadata.json sidecars (real or export-synthesized) are archive members too
-        Assert.All(names, n => Assert.Matches(@"^(library\.json|Songs/[^/]+\.cho|Songs/[^/]+\.png|Songs/[^/]+\.metadata\.json|Setlists/[^/]+\.json)$", n));
+        Assert.All(names, n => Assert.Matches(@"^(library\.json|Songs/[^/]+\.cho|Songs/[^/]+\.png|Songs/audio-[0-9a-f]{32}\.mp3|Songs/[^/]+\.metadata\.json|Setlists/[^/]+\.json)$", n));
         Assert.DoesNotContain(names, n => n.Contains("Trash"));
+    }
+
+    [Fact]
+    public async Task Deletion_tombstones_roundtrip_byte_exact_alongside_songs()
+    {
+        using var source = new TempLibrary();
+        var song = await source.Repo.SaveSongAsync(NewDoc("Real"), null);
+        var deletedId = Guid.NewGuid();
+        var tombstone = SongDeletionCodec.Write(
+            new SongDeletion(deletedId, new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero)));
+        File.WriteAllBytes(
+            Path.Combine(source.Repo.SongsPath, SongDeletionCodec.FileName(deletedId)), tombstone);
+        // a tombstone may also coexist with a newer restored chart
+        var coexistId = Guid.NewGuid();
+        File.WriteAllText(
+            Path.Combine(source.Repo.SongsPath, $"{coexistId:D}.cho"),
+            $"{{title: Restored}}\n{{meta: chorddesk_id {coexistId:D}}}\n\nagain\n", Utf8NoBom);
+        File.WriteAllBytes(
+            Path.Combine(source.Repo.SongsPath, SongDeletionCodec.FileName(coexistId)),
+            SongDeletionCodec.Write(new SongDeletion(coexistId, DateTimeOffset.UtcNow.AddDays(-2))));
+
+        using var archive = new MemoryStream();
+        await LibraryArchive.ExportAsync(source.Repo, archive);
+        archive.Position = 0;
+        using (var peek = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true))
+        {
+            Assert.Equal(tombstone,
+                ReadEntry(peek, $"Songs/{SongDeletionCodec.FileName(deletedId)}"));
+        }
+
+        archive.Position = 0;
+        using var target = new TempLibrary();
+        using var prepared = await target.Repo.PrepareRestoreAsync(archive);
+        try
+        {
+            await target.Repo.ApplyRestoreAsync(prepared);
+            Assert.Equal(tombstone, File.ReadAllBytes(
+                Path.Combine(target.Repo.SongsPath, SongDeletionCodec.FileName(deletedId))));
+            Assert.True(File.Exists(
+                Path.Combine(target.Repo.SongsPath, SongDeletionCodec.FileName(coexistId))));
+        }
+        finally
+        {
+            CleanSiblings(target);
+        }
+    }
+
+    [Fact]
+    public async Task A_malformed_tombstone_refuses_the_whole_archive()
+    {
+        using var lib = new TempLibrary();
+        var id = Guid.NewGuid();
+        using var zip = MakeZipWithMarker(
+            ($"Songs/{id:D}.deleted.json", "{\"formatVersion\":\"9.9\"}"),
+            ("Songs/ok.cho", "{title: ok}\n"));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.PrepareRestoreAsync(lib.Repo, zip));
     }
 
     [Fact]
@@ -854,5 +920,170 @@ public class ArchiveTests
         using var inspect = new ZipArchive(archive, ZipArchiveMode.Read);
         Assert.DoesNotContain(inspect.Entries,
             e => e.FullName.EndsWith(SyncItemMetadataCodec.FileSuffix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // ---- audio attachments (flat Songs/audio-<guidN>.mp3) ---------------
+
+    private static SongDocument DocWithAudio(string title, string? original, string? recorded)
+    {
+        var doc = NewDoc(title);
+        return doc with
+        {
+            Metadata = doc.Metadata with { OriginalAudio = original, RecordedAudio = recorded },
+        };
+    }
+
+    [Fact]
+    public async Task Referenced_mp3s_export_and_restore_orphans_do_not()
+    {
+        using var source = new TempLibrary();
+        var original = SongAudioReferenceTests.Name(21);
+        var recorded = SongAudioReferenceTests.Name(22);
+        var mp3A = SongAudioReferenceTests.Mp3(fill: 0x51);
+        var mp3B = SongAudioReferenceTests.Mp3WithId3();
+        var doc = DocWithAudio("Soundtracked", original, recorded);
+        await source.Repo.SaveSongAsync(doc, null,
+            attachments: new Dictionary<string, byte[]> { [original] = mp3A, [recorded] = mp3B });
+        // an orphan MP3 in Songs/ — no chart references it
+        var orphan = SongAudioReferenceTests.Name(23);
+        File.WriteAllBytes(Path.Combine(source.Repo.SongsPath, orphan), SongAudioReferenceTests.Mp3());
+
+        using var archive = new MemoryStream();
+        await LibraryArchive.ExportAsync(source.Repo, archive);
+        archive.Position = 0;
+
+        using (var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true))
+        {
+            Assert.Contains(zip.Entries, e => e.FullName == "Songs/" + original);
+            Assert.Contains(zip.Entries, e => e.FullName == "Songs/" + recorded);
+            Assert.DoesNotContain(zip.Entries, e => e.FullName == "Songs/" + orphan);
+            Assert.Equal(2, zip.Entries.Count(e => e.FullName.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase)));
+        }
+
+        using var target = new TempLibrary();
+        using var prepared = await LibraryArchive.PrepareRestoreAsync(target.Repo, archive);
+        try
+        {
+            await LibraryArchive.ApplyRestoreAsync(target.Repo, prepared);
+
+            Assert.Equal(mp3A, File.ReadAllBytes(Path.Combine(target.Repo.SongsPath, original)));
+            Assert.Equal(mp3B, File.ReadAllBytes(Path.Combine(target.Repo.SongsPath, recorded)));
+            Assert.False(File.Exists(Path.Combine(target.Repo.SongsPath, orphan)));
+            await target.Repo.ScanAsync();
+            var reopened = await target.Repo.OpenSongAsync(doc.Id);
+            Assert.Equal(original, reopened!.Document.Metadata.OriginalAudio);
+            Assert.Equal(recorded, reopened.Document.Metadata.RecordedAudio);
+        }
+        finally
+        {
+            CleanSiblings(target);
+        }
+    }
+
+    [Fact]
+    public async Task Referenced_but_absent_mp3_does_not_block_export()
+    {
+        using var source = new TempLibrary();
+        var missing = SongAudioReferenceTests.Name(24);
+        await source.Repo.SaveSongAsync(DocWithAudio("Dangling Ref", missing, null), null); // no attachment bytes
+
+        using var archive = new MemoryStream();
+        await LibraryArchive.ExportAsync(source.Repo, archive);
+        archive.Position = 0;
+        using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
+        Assert.DoesNotContain(zip.Entries, e => e.FullName.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Export_refuses_a_referenced_mp3_corrupted_after_save()
+    {
+        using var source = new TempLibrary();
+        var audio = SongAudioReferenceTests.Name(26);
+        var doc = DocWithAudio("Corrupt On Disk", audio, null);
+        await source.Repo.SaveSongAsync(doc, null,
+            attachments: new Dictionary<string, byte[]> { [audio] = SongAudioReferenceTests.Mp3() });
+
+        // the bytes no longer match what a restore would accept — the export
+        // must refuse rather than ship a ZIP its own importer rejects
+        File.WriteAllBytes(Path.Combine(source.Repo.SongsPath, audio),
+            "corrupted after save"u8.ToArray());
+
+        using var archive = new MemoryStream();
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.ExportAsync(source.Repo, archive));
+        Assert.Contains("is not a valid MP3", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Mp3_entry_with_a_non_mp3_payload_is_rejected()
+    {
+        using var lib = new TempLibrary();
+        using var zip = MakeZipBytes(
+            ("library.json", "{\"version\":1}\n"u8.ToArray()),
+            ("Songs/ok.cho", "{title: ok}\n\nbody\n"u8.ToArray()),
+            ("Songs/" + SongAudioReferenceTests.Name(25), "definitely not an mp3"u8.ToArray()));
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.PrepareRestoreAsync(lib.Repo, zip));
+        Assert.Contains("not an MP3", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Songs/riff.mp3")]                                    // not the generated shape
+    [InlineData("Songs/audio-0123456789abcdef0123456789abcd.mp3")]    // 31 hex digits
+    [InlineData("Elsewhere/audio-0123456789abcdef0123456789abcdef.mp3")] // outside Songs/
+    public async Task Mp3_entry_with_an_unsafe_path_is_rejected(string badName)
+    {
+        using var lib = new TempLibrary();
+        using var zip = MakeZipBytes(
+            ("library.json", "{\"version\":1}\n"u8.ToArray()),
+            ("Songs/ok.cho", "{title: ok}\n\nbody\n"u8.ToArray()),
+            (badName, SongAudioReferenceTests.Mp3()));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.PrepareRestoreAsync(lib.Repo, zip));
+    }
+
+    // ---- resource lists on real legacy sidecars (ZIP-only enrichment) ---
+
+    [Fact]
+    public async Task Export_enriches_a_legacy_sidecar_resource_list_without_touching_the_source()
+    {
+        using var source = new TempLibrary();
+        var audio = SongAudioReferenceTests.Name(7);
+        var songSource = $"{{title: Res}}\n{{meta: chorddesk_audio_original {audio}}}\n\n{{image: src=\"riff.png\"}}\nbody\n";
+        var songPath = Path.Combine(source.Repo.SongsPath, "res.cho");
+        File.WriteAllText(songPath, songSource, Utf8NoBom);
+        var parsed = ChordProCodec.Parse(songSource, "res.cho");
+        File.WriteAllBytes(Path.Combine(source.Repo.SongsPath, "riff.png"), TinyPng(3, 3));
+        File.WriteAllBytes(Path.Combine(source.Repo.SongsPath, audio), SongAudioReferenceTests.Mp3());
+        // a real legacy sidecar — predates the resources key; its own stamp,
+        // instant and properties must survive the enrichment verbatim
+        var stamp = new DateTimeOffset(2025, 5, 5, 5, 5, 5, TimeSpan.Zero);
+        var props = new Dictionary<string, JsonElement>
+        {
+            ["origin"] = JsonDocument.Parse("\"legacy\"").RootElement.Clone(),
+        };
+        var legacyBytes = SyncItemMetadataCodec.Write(new SyncItemMetadata(
+            SyncItemKind.Song, parsed.Id, stamp, "fp-legacy", props));
+        var sidecarPath = Path.Combine(source.Repo.SongsPath, SyncItemMetadataCodec.FileName(parsed.Id));
+        File.WriteAllBytes(sidecarPath, legacyBytes);
+
+        using var archive = new MemoryStream();
+        await LibraryArchive.ExportAsync(source.Repo, archive);
+        archive.Position = 0;
+
+        using (var inspect = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true))
+        {
+            var entry = inspect.GetEntry("Songs/" + SyncItemMetadataCodec.FileName(parsed.Id));
+            Assert.NotNull(entry);
+            var meta = SyncItemMetadataCodec.Read(EntryBytes(entry!), SyncItemKind.Song, parsed.Id);
+            Assert.Equal(new[] { audio, "riff.png" },
+                meta.Resources!.OrderBy(n => n, StringComparer.OrdinalIgnoreCase));
+            Assert.Equal(stamp, meta.ChangedAtUtc);          // preserved verbatim
+            Assert.Equal("fp-legacy", meta.ContentFingerprint);
+            Assert.Equal("legacy", meta.Properties!["origin"].GetString());
+        }
+
+        // enrichment is archive-only — the library's sidecar is byte-identical
+        Assert.Equal(legacyBytes, File.ReadAllBytes(sidecarPath));
     }
 }

@@ -168,5 +168,76 @@ public class SyncItemMetadataCodecTests
         Assert.Equal(stamped.ChangedAtUtc, read.ChangedAtUtc);
     }
 
+    // ---- resources (songs only — ≤10 safe distinct companion leaves) ----
+
+    [Fact]
+    public void Song_resources_round_trip_and_an_absent_key_reads_unknown()
+    {
+        var id = Guid.NewGuid();
+        var when = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var meta = new SyncItemMetadata(SyncItemKind.Song, id, when, "fp",
+            Resources: new[] { "riff.png", "audio-0123456789abcdef0123456789abcdef.mp3" });
+
+        var read = SyncItemMetadataCodec.Read(SyncItemMetadataCodec.Write(meta), SyncItemKind.Song, id);
+        Assert.Equal(new[] { "riff.png", "audio-0123456789abcdef0123456789abcdef.mp3" }, read.Resources);
+
+        // a legacy sidecar never carries the key — "unknown", not "none"
+        var legacy = new SyncItemMetadata(SyncItemKind.Song, id, when, "fp");
+        var legacyBytes = SyncItemMetadataCodec.Write(legacy);
+        Assert.DoesNotContain("resources", Encoding.UTF8.GetString(legacyBytes), StringComparison.Ordinal);
+        Assert.Null(SyncItemMetadataCodec.Read(legacyBytes, SyncItemKind.Song, id).Resources);
+        // an explicit JSON null reads the same way
+        var nullKey = Bytes($"{{\"schemaVersion\":1,\"formatVersion\":\"1.0\",\"kind\":\"song\",\"itemId\":\"{id:D}\",\"resources\":null}}");
+        Assert.Null(SyncItemMetadataCodec.Read(nullKey, SyncItemKind.Song, id).Resources);
+    }
+
+    [Theory]
+    [InlineData("../escape.png")]    // separators
+    [InlineData("my riff.png")]      // space
+    [InlineData("riff.gif")]         // not a png/mp3 leaf
+    [InlineData("audio-zzzz.mp3")]   // malformed attachment name
+    [InlineData(".hidden.png")]      // leading dot
+    public void Write_rejects_an_unsafe_resource_leaf(string name)
+    {
+        var meta = new SyncItemMetadata(SyncItemKind.Song, Guid.NewGuid(), null, null,
+            Resources: new[] { "riff.png", name });
+        Assert.Throws<ArgumentException>(() => SyncItemMetadataCodec.Write(meta));
+    }
+
+    [Fact]
+    public void Resources_reject_duplicates_setlists_and_the_cap()
+    {
+        var id = Guid.NewGuid();
+        Assert.Throws<ArgumentException>(() => SyncItemMetadataCodec.Write(
+            new SyncItemMetadata(SyncItemKind.Song, id, null, null,
+                Resources: new[] { "RIFF.png", "riff.png" }))); // case-insensitive dup
+        Assert.Throws<ArgumentException>(() => SyncItemMetadataCodec.Write(
+            new SyncItemMetadata(SyncItemKind.Setlist, id, null, null,
+                Resources: new[] { "riff.png" }))); // setlists carry none
+        var over = Enumerable.Range(0, SyncItemMetadataCodec.MaxResources + 1)
+            .Select(i => $"image-{i:D2}.png").ToArray();
+        Assert.Throws<ArgumentException>(() => SyncItemMetadataCodec.Write(
+            new SyncItemMetadata(SyncItemKind.Song, id, null, null, Resources: over)));
+        // exactly the cap is fine
+        var atCap = Enumerable.Range(0, SyncItemMetadataCodec.MaxResources)
+            .Select(i => $"image-{i:D2}.png").ToArray();
+        SyncItemMetadataCodec.Write(new SyncItemMetadata(SyncItemKind.Song, id, null, null, Resources: atCap));
+    }
+
+    [Fact]
+    public void Read_rejects_an_invalid_resources_block()
+    {
+        var id = Guid.NewGuid();
+        var bad = Bytes($"{{\"schemaVersion\":1,\"formatVersion\":\"1.0\",\"kind\":\"song\",\"itemId\":\"{id:D}\",\"resources\":[\"../evil.png\"]}}");
+        Assert.Throws<InvalidDataException>(() =>
+            SyncItemMetadataCodec.Read(bad, SyncItemKind.Song, id));
+        var dup = Bytes($"{{\"schemaVersion\":1,\"formatVersion\":\"1.0\",\"kind\":\"song\",\"itemId\":\"{id:D}\",\"resources\":[\"a.png\",\"A.png\"]}}");
+        Assert.Throws<InvalidDataException>(() =>
+            SyncItemMetadataCodec.Read(dup, SyncItemKind.Song, id));
+        var setlist = Bytes($"{{\"schemaVersion\":1,\"formatVersion\":\"1.0\",\"kind\":\"setlist\",\"itemId\":\"{id:D}\",\"resources\":[\"a.png\"]}}");
+        Assert.Throws<InvalidDataException>(() =>
+            SyncItemMetadataCodec.Read(setlist, SyncItemKind.Setlist, id));
+    }
+
     private static byte[] Bytes(string json) => Encoding.UTF8.GetBytes(json);
 }

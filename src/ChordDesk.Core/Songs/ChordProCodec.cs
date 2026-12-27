@@ -19,6 +19,8 @@ public static partial class ChordProCodec
 {
     public const string IdMetaKey = "chorddesk_id";
     public const string FieldMetaKey = "chorddesk_field";
+    public const string OriginalAudioMetaKey = "chorddesk_audio_original";
+    public const string RecordedAudioMetaKey = "chorddesk_audio_recorded";
 
     // Sane bounds for custom fields — anything beyond is a hand-edited line
     // kept verbatim in UnknownHeader rather than dropped.
@@ -44,7 +46,7 @@ public static partial class ChordProCodec
 
         string? title = null, artist = null, album = null, year = null,
             copyright = null, key = null, tuning = null, tempo = null,
-            notes = null, sourceUrl = null,
+            notes = null, sourceUrl = null, originalAudio = null, recordedAudio = null,
             subtitle = null, sortTitle = null, sortArtist = null, timeSignature = null;
         int? capo = null, duration = null;
         var credits = new List<string>();
@@ -187,6 +189,12 @@ public static partial class ChordProCodec
                     case "source":
                         SetScalar(ref sourceUrl, metaValue, line, unknown);
                         break;
+                    case OriginalAudioMetaKey:
+                        SetAudioReference(ref originalAudio, metaValue, line, unknown);
+                        break;
+                    case RecordedAudioMetaKey:
+                        SetAudioReference(ref recordedAudio, metaValue, line, unknown);
+                        break;
                     default:
                         unknown.Add(line.TrimEnd());
                         break;
@@ -277,6 +285,8 @@ public static partial class ChordProCodec
             DurationSeconds = duration,
             Notes = notes,
             SourceUrl = sourceUrl,
+            OriginalAudio = originalAudio,
+            RecordedAudio = recordedAudio,
             Credits = credits,
             Tags = tags,
             Composers = composers,
@@ -330,6 +340,12 @@ public static partial class ChordProCodec
         AppendMeta(sb, "tuning", metadata.Tuning);
         AppendMeta(sb, "notes", metadata.Notes);
         AppendMeta(sb, "source_url", metadata.SourceUrl);
+        // Audio refs are generated names only — an unsafe programmatic
+        // value is dropped rather than written into the file.
+        if (SongAudioReference.IsSafeFileName(metadata.OriginalAudio))
+            AppendMeta(sb, OriginalAudioMetaKey, metadata.OriginalAudio);
+        if (SongAudioReference.IsSafeFileName(metadata.RecordedAudio))
+            AppendMeta(sb, RecordedAudioMetaKey, metadata.RecordedAudio);
         foreach (var field in metadata.CustomFields)
             AppendMeta(sb, FieldMetaKey, JsonSerializer.Serialize(new[] { field.Name, field.Value }));
 
@@ -377,6 +393,17 @@ public static partial class ChordProCodec
             field = parsed;
         else
             unknown.Add(originalLine.TrimEnd()); // invalid or repeated — preserved, not lost
+    }
+
+    /// <summary>An audio reference binds only to a strict generated leaf
+    /// name — a malformed value or a repeated key survives verbatim in
+    /// UnknownHeader, never silently dropped or accepted.</summary>
+    private static void SetAudioReference(ref string? field, string value, string originalLine, List<string> unknown)
+    {
+        if (field is null && SongAudioReference.IsSafeFileName(value))
+            field = value;
+        else
+            unknown.Add(originalLine.TrimEnd());
     }
 
     /// <summary>

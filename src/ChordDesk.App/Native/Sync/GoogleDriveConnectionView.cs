@@ -241,7 +241,10 @@ internal sealed class GoogleDriveConnectionView : ContentView
         _planRoot = root;
         RenderPlan(plan);
 
-        var toDrive = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToSharedFolder);
+        var toDrive = plan.Entries.Count(e => e.Direction
+            is FolderExchangeDirection.ToSharedFolder
+            or FolderExchangeDirection.DeleteOnSharedFolder
+            or FolderExchangeDirection.RecordDeletionOnSharedFolder);
         var adds = plan.Entries.Count(e => e.Direction != FolderExchangeDirection.Conflict);
         var conflicts = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.Conflict);
         // "applying creates it" only shows when the plan would actually upload
@@ -267,6 +270,10 @@ internal sealed class GoogleDriveConnectionView : ContentView
             {
                 FolderExchangeDirection.ToSharedFolder => "SEND TO DRIVE",
                 FolderExchangeDirection.ToDevice => "ADD TO DEVICE",
+                FolderExchangeDirection.DeleteOnSharedFolder => "REMOVE FROM DRIVE",
+                FolderExchangeDirection.DeleteOnDevice => "REMOVE FROM DEVICE",
+                FolderExchangeDirection.RecordDeletionOnSharedFolder => "SEND DELETION TO DRIVE",
+                FolderExchangeDirection.RecordDeletionOnDevice => "RECORD DELETION ON DEVICE",
                 _ => "CONFLICT",
             };
             var text = $"{kind} — {entry.Name}"
@@ -296,19 +303,27 @@ internal sealed class GoogleDriveConnectionView : ContentView
             return;
         }
 
-        var toDrive = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToSharedFolder);
-        var toDevice = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.ToDevice);
+        var toDrive = plan.Entries.Count(e => e.Direction
+            is FolderExchangeDirection.ToSharedFolder
+            or FolderExchangeDirection.DeleteOnSharedFolder
+            or FolderExchangeDirection.RecordDeletionOnSharedFolder);
+        var toDevice = plan.Entries.Count(e => e.Direction
+            is FolderExchangeDirection.ToDevice
+            or FolderExchangeDirection.DeleteOnDevice
+            or FolderExchangeDirection.RecordDeletionOnDevice);
+        var delDevice = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.DeleteOnDevice);
         var conflicts = plan.Entries.Count(e => e.Direction == FolderExchangeDirection.Conflict);
         var confirmed = await _dialogOwner.DisplayAlertAsync(
             "Apply Drive exchange?",
-            $"Add {toDevice} item(s) to this device."
+            $"Apply {toDevice} change(s) to this device"
+            + (delDevice > 0 ? $" — {delDevice} outdated copy(ies) move to Trash with their exclusive attachments (shared files stay)" : "") + "."
             + (toDrive > 0
                 ? plan.ArchiveExists
-                    ? $" Upload the merged ChordDesk.zip with {toDrive} new item(s) as a new revision of the same Drive file."
-                    : $" Create ChordDesk.zip in My Drive with {toDrive} item(s)."
+                    ? $" Upload the merged ChordDesk.zip with {toDrive} change(s) — including deletions — as a new revision of the same Drive file."
+                    : $" Create ChordDesk.zip in My Drive with {toDrive} change(s)."
                 : "")
             + (conflicts > 0 ? $" {conflicts} conflict(s) stay untouched on both sides." : "")
-            + " No song or setlist copy is replaced or deleted.",
+            + " Nothing is overwritten; removals land in Trash, never a permanent delete.",
             "Apply", "Cancel");
         if (!confirmed)
             return;
@@ -326,11 +341,11 @@ internal sealed class GoogleDriveConnectionView : ContentView
             // Directional counts come from the reviewed plan — the result's
             // total counts both directions of the staged merge.
             if (result.Uploaded)
-                Show($"Added {toDevice} item(s) to this device; sent {toDrive} item(s) to Drive.");
+                Show($"Applied {toDevice} change(s) to this device; sent {toDrive} change(s) to Drive.");
             else if (result.UploadWarning is { } warning)
                 Show(warning); // provider text already says what landed locally
             else
-                Show($"Added {toDevice} item(s) to this device.");
+                Show($"Applied {toDevice} change(s) to this device.");
         }
         finally
         {

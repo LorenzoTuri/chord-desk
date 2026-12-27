@@ -4,6 +4,7 @@ using ChordDesk.Core.Library;
 using ChordDesk.Core.Setlists;
 using ChordDesk.Core.Songs;
 using ChordDesk.Core.Sync;
+using ChordDesk.Storage.FileSystem.Archive;
 using ChordDesk.Storage.FileSystem.Repositories;
 
 namespace ChordDesk.Tests;
@@ -592,7 +593,65 @@ public class FileLibraryRepositoryTests
             p => Path.GetFileName(p).Contains(".metadata.", StringComparison.Ordinal));
         Assert.Equal(sidecarBytes, File.ReadAllBytes(moved));
         Assert.Single(Directory.GetFiles(lib.Repo.TrashPath, "*.cho"));
-        Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath)); // no orphan sidecar left
+        // only the deletion tombstone remains — no orphan sidecar or chart
+        Assert.Equal(new[] { SongDeletionCodec.FileName(saved.Document.Id) },
+            Directory.EnumerateFiles(lib.Repo.SongsPath).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task Delete_writes_a_permanent_tombstone_before_trashing_the_chart()
+    {
+        using var lib = new TempLibrary();
+        var saved = await lib.Repo.SaveSongAsync(NewDoc("Doomed"), null);
+        var before = DateTimeOffset.UtcNow;
+
+        await lib.Repo.DeleteSongAsync(saved);
+        var after = DateTimeOffset.UtcNow;
+
+        var markerPath = Path.Combine(lib.Repo.SongsPath, SongDeletionCodec.FileName(saved.Document.Id));
+        Assert.True(File.Exists(markerPath));
+        var tombstone = SongDeletionCodec.Read(File.ReadAllBytes(markerPath), saved.Document.Id);
+        Assert.Equal(saved.Document.Id, tombstone.SongId);
+        Assert.InRange(tombstone.DeletedAtUtc, before, after);
+        // chart + sidecar left for Trash; the marker stays in Songs/
+        Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.cho"));
+        Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.metadata.json"));
+        Assert.Equal(2, Directory.GetFiles(lib.Repo.TrashPath).Length);
+    }
+
+    [Fact]
+    public async Task Delete_keeps_the_later_instant_of_an_existing_tombstone()
+    {
+        using var lib = new TempLibrary();
+        var saved = await lib.Repo.SaveSongAsync(NewDoc("Restored then doomed"), null);
+        var markerPath = Path.Combine(lib.Repo.SongsPath, SongDeletionCodec.FileName(saved.Document.Id));
+        var later = DateTimeOffset.UtcNow.AddDays(1);
+        File.WriteAllBytes(markerPath,
+            SongDeletionCodec.Write(new SongDeletion(saved.Document.Id, later)));
+
+        await lib.Repo.DeleteSongAsync(saved);
+
+        var tombstone = SongDeletionCodec.Read(File.ReadAllBytes(markerPath), saved.Document.Id);
+        Assert.Equal(later, tombstone.DeletedAtUtc); // monotonic — never backwards
+    }
+
+    [Theory]
+    [InlineData("{\"formatVersion\":\"1.0\",\"songId\":\"other\",\"deletedAtUtc\":\"2026-01-01T00:00:00Z\"}")] // wrong id
+    [InlineData("garbage")]                                                                                  // malformed
+    [InlineData("{\"formatVersion\":\"2.0\"}")]                                                              // wrong version
+    public async Task Delete_refuses_to_replace_a_marker_it_cannot_verify(string marker)
+    {
+        using var lib = new TempLibrary();
+        var saved = await lib.Repo.SaveSongAsync(NewDoc("Guarded"), null);
+        var markerPath = Path.Combine(lib.Repo.SongsPath, SongDeletionCodec.FileName(saved.Document.Id));
+        var original = marker.Replace("other", $"{Guid.NewGuid():D}", StringComparison.Ordinal);
+        File.WriteAllText(markerPath, original);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => lib.Repo.DeleteSongAsync(saved));
+
+        Assert.Equal(original, File.ReadAllText(markerPath)); // marker untouched
+        Assert.Single(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.cho")); // song still live
+        Assert.Empty(Directory.GetFiles(lib.Repo.TrashPath));
     }
 
     [Fact]
@@ -674,5 +733,117 @@ public class FileLibraryRepositoryTests
         var saved = await lib.Repo.SaveSongAsync(doc, expected: null);
         await Assert.ThrowsAsync<ArgumentException>(() =>
             lib.Repo.SaveSongAsync(doc, expected: saved, initialMetadata: SidecarFor(doc.Id)));
+    }
+
+    // ---- exclusive-resource Trash cleanup ------------------------------
+
+    private static byte[] TinyPng()
+    {
+        var png = new byte[33];
+        new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }.CopyTo(png, 0);
+        png[11] = 13;
+        png[12] = (byte)'I'; png[13] = (byte)'H'; png[14] = (byte)'D'; png[15] = (byte)'R';
+        png[19] = 2; png[23] = 2;
+        return png;
+    }
+
+    [Fact]
+    public async Task Delete_groups_exclusive_png_and_mp3_with_the_chart()
+    {
+        using var lib = new TempLibrary();
+        var audio = SongAudioReferenceTests.Name(1);
+        var mp3 = SongAudioReferenceTests.Mp3(fill: 0x5A);
+        var png = TinyPng();
+        var doc = ChordProCodec.Parse(
+            $"{{title: Attached}}\n{{meta: chorddesk_audio_original {audio}}}\n\n{{image: src=\"riff.png\"}}\nbody\n",
+            "attached.cho");
+        var saved = await lib.Repo.SaveSongAsync(doc, null,
+            attachments: new Dictionary<string, byte[]> { ["riff.png"] = png, [audio] = mp3 });
+
+        await lib.Repo.DeleteSongAsync(saved);
+
+        Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.cho"));
+        Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.png"));
+        Assert.Empty(Directory.EnumerateFiles(lib.Repo.SongsPath, "*.mp3"));
+        Assert.Empty(Directory.GetFiles(lib.Repo.TrashPath)); // nothing flat
+        var group = Assert.Single(Directory.GetDirectories(lib.Repo.TrashPath));
+        Assert.StartsWith($"{saved.Document.Id:D}.", Path.GetFileName(group), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(
+            new[]
+            {
+                audio, "riff.png", $"{saved.Document.Id:D}.cho",
+                SyncItemMetadataCodec.FileName(saved.Document.Id),
+            }.OrderBy(n => n, StringComparer.OrdinalIgnoreCase),
+            Directory.EnumerateFiles(group).Select(Path.GetFileName)
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase));
+        Assert.Equal(mp3, File.ReadAllBytes(Path.Combine(group, audio)));
+        Assert.Equal(png, File.ReadAllBytes(Path.Combine(group, "riff.png")));
+    }
+
+    [Fact]
+    public async Task Delete_keeps_a_resource_until_the_last_chart_referencing_it()
+    {
+        using var lib = new TempLibrary();
+        var png = TinyPng();
+        var first = await lib.Repo.SaveSongAsync(
+            ChordProCodec.Parse("{title: First}\n\n{image: riff.png}\nx\n", "first.cho"), null,
+            attachments: new Dictionary<string, byte[]> { ["riff.png"] = png });
+        var second = await lib.Repo.SaveSongAsync(
+            ChordProCodec.Parse("{title: Second}\n\n{image: riff.png}\nx\n", "second.cho"), null);
+
+        await lib.Repo.DeleteSongAsync(first);
+        // still referenced by Second — stays, and the delete is a plain flat move
+        Assert.True(File.Exists(Path.Combine(lib.Repo.SongsPath, "riff.png")));
+        Assert.Empty(Directory.GetDirectories(lib.Repo.TrashPath));
+        Assert.Equal(2, Directory.GetFiles(lib.Repo.TrashPath).Length);
+
+        await lib.Repo.DeleteSongAsync(second);
+        // the last referencing chart is gone — now the image joins the group
+        Assert.False(File.Exists(Path.Combine(lib.Repo.SongsPath, "riff.png")));
+        var group = Assert.Single(Directory.GetDirectories(lib.Repo.TrashPath));
+        Assert.Contains(Directory.EnumerateFiles(group),
+            p => Path.GetFileName(p) == "riff.png");
+    }
+
+    [Fact]
+    public async Task An_unprovable_sibling_keeps_every_referenced_file()
+    {
+        using var lib = new TempLibrary();
+        var png = TinyPng();
+        var saved = await lib.Repo.SaveSongAsync(
+            ChordProCodec.Parse("{title: First}\n\n{image: riff.png}\nx\n", "first.cho"), null,
+            attachments: new Dictionary<string, byte[]> { ["riff.png"] = png });
+        // a sibling chart too large to prove exclusivity over — the scan
+        // refuses to guess and every referenced file stays put
+        File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, "huge.cho"),
+            new byte[(int)(LibraryArchive.MaxSheetBytes + 1)]);
+
+        await lib.Repo.DeleteSongAsync(saved);
+
+        Assert.True(File.Exists(Path.Combine(lib.Repo.SongsPath, "riff.png")));
+        Assert.Empty(Directory.GetDirectories(lib.Repo.TrashPath));
+        Assert.Equal(2, Directory.GetFiles(lib.Repo.TrashPath).Length); // chart + sidecar, flat
+    }
+
+    [Fact]
+    public async Task A_forged_sidecar_resource_claim_moves_no_unrelated_file()
+    {
+        using var lib = new TempLibrary();
+        var png = TinyPng();
+        var strayPath = Path.Combine(lib.Repo.SongsPath, "stray.png");
+        File.WriteAllBytes(strayPath, png);
+        var saved = await lib.Repo.SaveSongAsync(
+            ChordProCodec.Parse("{title: Plain}\n\nbody\n", "plain.cho"), null);
+        // forge the sidecar to claim the stray — the chart is the authority
+        File.WriteAllBytes(
+            Path.Combine(lib.Repo.SongsPath, SyncItemMetadataCodec.FileName(saved.Document.Id)),
+            SyncItemMetadataCodec.Write(new SyncItemMetadata(SyncItemKind.Song, saved.Document.Id,
+                DateTimeOffset.UtcNow, "sha256:forged", Resources: new[] { "stray.png" })));
+
+        await lib.Repo.DeleteSongAsync(saved);
+
+        Assert.True(File.Exists(strayPath)); // unreferenced by the chart — untouched
+        Assert.Empty(Directory.GetDirectories(lib.Repo.TrashPath)); // no group — flat move
+        Assert.Equal(2, Directory.GetFiles(lib.Repo.TrashPath).Length);
     }
 }

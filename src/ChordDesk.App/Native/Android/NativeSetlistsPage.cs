@@ -24,7 +24,25 @@ internal sealed class NativeSetlistsPage : ContentPage
 
         _view.ItemTemplate = new DataTemplate(() =>
         {
-            var row = new NativeListRow();
+            // icon buttons handle their own tap — edit/delete never opens
+            var edit = NativeActionButtons.IconOnly(NativeActionButtons.Edit(), "Edit setlist");
+            var delete = NativeActionButtons.IconOnly(NativeActionButtons.Delete(), "Delete setlist");
+            edit.Clicked += async (s, _) =>
+            {
+                if (((Button)s!).BindingContext is Setlist setlist)
+                    await Navigation.PushModalAsync(new SetlistEditorView(_f, setlist).CreatePage());
+            };
+            delete.Clicked += async (s, _) =>
+            {
+                if (((Button)s!).BindingContext is Setlist setlist)
+                    await DeleteSetlistAsync(setlist);
+            };
+            var row = new NativeListRow(new HorizontalStackLayout
+            {
+                Spacing = 2,
+                VerticalOptions = LayoutOptions.Center,
+                Children = { edit, delete },
+            });
             row.SetBinding(NativeListRow.TitleProperty, nameof(Setlist.Name));
             row.SetBinding(NativeListRow.SubtitleProperty, new Binding("Entries.Count", stringFormat: "{0} song(s)"));
             row.SetBinding(SemanticProperties.DescriptionProperty, new Binding(nameof(Setlist.Name), stringFormat: "Open {0}"));
@@ -82,5 +100,20 @@ internal sealed class NativeSetlistsPage : ContentPage
 
         _view.SelectedItem = null; // reset before navigating so a re-tap still fires
         _ = NativeNavigation.PushAsync(this, new NativeSetlistPage(_f, setlist.Id, setlist.Name));
+    }
+
+    private async Task DeleteSetlistAsync(Setlist setlist)
+    {
+        if (!await DisplayAlertAsync("Delete setlist?",
+            $"Delete “{setlist.Name}”? The file moves to Trash.", "Delete", "Cancel"))
+            return;
+        try
+        {
+            await _f.Session.DeleteSetlistAsync(setlist);
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"Delete failed: {ex.Message}";
+        }
     }
 }

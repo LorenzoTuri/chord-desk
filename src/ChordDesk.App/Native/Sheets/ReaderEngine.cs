@@ -58,7 +58,8 @@ internal static class ReaderEngine
         int preferredPages,
         bool continuous,
         bool dark = false,
-        string? subtitle = null)
+        string? subtitle = null,
+        bool simplify = false)
     {
         var sb = new StringBuilder(Script.Length + 8192);
         sb.Append(dark
@@ -79,7 +80,7 @@ internal static class ReaderEngine
             // scroll container doubles as the .measure-free flow copy
             sb.Append("<div class=\"sheet-scroll\" style=\"--fsize:").Append(fsize).Append("\">");
             PrintHtmlBuilder.RenderSheet(sb, chart, title, artist, metaLine,
-                transpose, preferFlats, naming, interactive: true, subtitle: subtitle);
+                transpose, preferFlats, naming, interactive: true, subtitle: subtitle, simplify: simplify);
             sb.Append("</div>");
         }
         else
@@ -90,7 +91,7 @@ internal static class ReaderEngine
               .Append("<div class=\"pages\"></div>")
               .Append("<div class=\"measure\">");
             PrintHtmlBuilder.RenderSheet(sb, chart, title, artist, metaLine,
-                transpose, preferFlats, naming, interactive: true, subtitle: subtitle);
+                transpose, preferFlats, naming, interactive: true, subtitle: subtitle, simplify: simplify);
             sb.Append("</div></div>");
         }
 

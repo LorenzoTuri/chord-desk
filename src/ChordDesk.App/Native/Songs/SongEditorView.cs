@@ -36,17 +36,28 @@ internal sealed class SongEditorView : WorkspaceTaskView
     private CancellationTokenSource? _autosaveCts;
     /// <summary>PNG bytes pasted but not yet persisted, by generated leaf name.</summary>
     private readonly Dictionary<string, byte[]> _pendingImages = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>MP3 bytes attached but not yet persisted, by generated leaf name.</summary>
+    private readonly Dictionary<string, byte[]> _pendingAudio = new(StringComparer.OrdinalIgnoreCase);
+    private string? _originalAudio;
+    private string? _recordedAudio;
+    private Label? _audioOriginalState;
+    private Label? _audioRecordedState;
 #if WINDOWS
     private Microsoft.UI.Xaml.Controls.TextBox? _nativeBody;
 #endif
 
-    private readonly Entry _title, _artist, _album, _year, _key, _capo, _tuning, _tempo, _duration, _tags, _sourceUrl;
-    private readonly Entry _subtitle, _sortTitle, _sortArtist, _timeSignature, _notes, _copyright;
+    private readonly Entry _title, _artist, _album, _year, _tempo, _duration, _tags, _sourceUrl;
+    private readonly Entry _subtitle, _notes, _copyright;
+    // reader-controlled display values — mirrors, never edited here (not
+    // Field() entries: their Text changes must not mark the draft dirty)
+    private readonly Entry _capoView = new() { IsReadOnly = true };
+    private readonly Entry _transposeView = new() { IsReadOnly = true };
+    private CheckBox? _simplifyBox;
+    private bool _simplify;
     private readonly Editor _body;
     private readonly Label _status = new() { IsVisible = false, FontSize = 12, Padding = new Thickness(10, 0, 10, 4) };
     private readonly Label _warnings = new() { IsVisible = false, FontSize = 12 };
     private readonly Label _durationError = new() { IsVisible = false, FontSize = 11 };
-    private readonly Label _capoError = new() { IsVisible = false, FontSize = 11 };
     private readonly Button _reload = new() { Text = "Reload from disk", IsVisible = false };
     private readonly Button _saveCopy = NativeActionButtons.SaveCopy();
     private readonly Button _insertChord = new() { Text = "Chord", FontSize = 13, Padding = new Thickness(8, 2) };
@@ -82,6 +93,12 @@ internal sealed class SongEditorView : WorkspaceTaskView
     /// <summary>The chart id this editor owns — the workspace dedups by it.</summary>
     public Guid SongId => _doc.Id;
 
+    /// <summary>Raised once — after a new/imported chart's first successful
+    /// commit — so the caller can retire the draft's source state. The
+    /// handler clears only on success: a failed or cancelled first save
+    /// leaves it armed for a later retry.</summary>
+    public event Action? FirstSaved;
+
     public SongEditorView(NativeWorkspaceFeatures features, SongDocument document, SongSnapshot? expected,
         IReadOnlyList<string>? warnings = null, WorkspaceTaskHost? host = null,
         SyncItemMetadata? initialMetadata = null)
@@ -98,17 +115,11 @@ internal sealed class SongEditorView : WorkspaceTaskView
         _artist = Field("Artist");
         _album = Field("Album");
         _year = Field("Year");
-        _key = Field("Key");
-        _capo = Field("Capo (fret)");
-        _tuning = Field("Tuning");
         _tempo = Field("Tempo");
         _duration = Field("Duration (m:ss)");
         _tags = Field("Tags (comma-separated)");
         _sourceUrl = Field("Source URL");
         _subtitle = Field("Subtitle (second header line)");
-        _sortTitle = Field("Title for sorting");
-        _sortArtist = Field("Artist for sorting");
-        _timeSignature = Field("e.g. 4/4 or 6/8");
         _notes = Field("Notes (one line)");
         _copyright = Field("Copyright");
 
@@ -166,29 +177,34 @@ internal sealed class SongEditorView : WorkspaceTaskView
             Children = { _insertChord, _insertBlock, _previewToggle },
         };
 
-        _detailsButton.Clicked += (_, _) => _details.IsVisible = !_details.IsVisible;
+        _detailsButton.Clicked += (_, _) =>
+        {
+            _details.IsVisible = !_details.IsVisible;
+            if (_details.IsVisible)
+                RefreshReaderValues(); // the reader may have moved them
+        };
         // everything that is not title or body lives in the collapsed
         // "Song details" panel — typed fields keep their existing bindings
         var detailsChildren = new List<View>
         {
+            // reader-set display values, read-only here (capo override or
+            // the chart's own capo; the remembered transpose)
+            new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
+                Children = { Labeled("Capo", _capoView), Labeled("Transpose", _transposeView) } },
             Labeled("Artist", _artist),
             new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
                 Children = { Labeled("Album", _album), Labeled("Year", _year) } },
             new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
-                Children = { Labeled("Key", _key), Labeled("Capo", _capo) } },
-            _capoError,
-            new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
-                Children = { Labeled("Tuning", _tuning), Labeled("Tempo", _tempo) } },
-            new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
-                Children = { Labeled("Duration", _duration), Labeled("Tags", _tags) } },
+                Children = { Labeled("Tempo", _tempo), Labeled("Duration", _duration) } },
             _durationError,
             new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
-                Children = { Labeled("Subtitle", _subtitle), Labeled("Time signature", _timeSignature) } },
-            new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
-                Children = { Labeled("Sort title", _sortTitle), Labeled("Sort artist", _sortArtist) } },
+                Children = { Labeled("Tags", _tags), Labeled("Subtitle", _subtitle) } },
             new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star) },
                 Children = { Labeled("Notes", _notes), Labeled("Copyright", _copyright) } },
             Labeled("Source URL", _sourceUrl),
+            new Label { Text = "Audio", FontSize = 12, FontAttributes = FontAttributes.Bold, Opacity = 0.7 },
+            AudioSlotRow(original: true),
+            AudioSlotRow(original: false),
             new Label { Text = "Additional fields", FontSize = 12, FontAttributes = FontAttributes.Bold, Opacity = 0.7 },
             _fieldRows,
             addField,
@@ -230,7 +246,12 @@ internal sealed class SongEditorView : WorkspaceTaskView
         _work.Add(_previewHost, 1, 0);
         _work.SizeChanged += (_, _) => ApplyPreviewLayout();
         Unloaded += (_, _) => _previewTimer?.Stop();
-        Loaded += (_, _) => { if (_previewEnabled) SchedulePreviewRefresh(); };
+        Loaded += (_, _) =>
+        {
+            RefreshReaderValues(); // a reader session may have moved them
+            if (_previewEnabled)
+                SchedulePreviewRefresh();
+        };
 
         // sticky footer — Save stays primary, the rest lives in the menu,
         // Close is mobile-only (task tabs close via the tab strip); save
@@ -294,15 +315,16 @@ internal sealed class SongEditorView : WorkspaceTaskView
             _doc = doc;
             _expected = expected;
             _pendingImages.Clear();
+            _pendingAudio.Clear();
+            _originalAudio = doc.Metadata.OriginalAudio;
+            _recordedAudio = doc.Metadata.RecordedAudio;
             var m = doc.Metadata;
             _title.Text = m.Title ?? string.Empty;
             _artist.Text = m.Artist; _album.Text = m.Album; _year.Text = m.Year;
-            _key.Text = m.Key; _tuning.Text = m.Tuning; _tempo.Text = m.Tempo;
-            _capo.Text = m.Capo?.ToString(); _sourceUrl.Text = m.SourceUrl;
+            _tempo.Text = m.Tempo; _sourceUrl.Text = m.SourceUrl;
             _duration.Text = m.DurationSeconds is { } d ? SongDuration.Format(d) : null;
             _tags.Text = string.Join(", ", m.Tags);
-            _subtitle.Text = m.Subtitle; _sortTitle.Text = m.SortTitle;
-            _sortArtist.Text = m.SortArtist; _timeSignature.Text = m.TimeSignature;
+            _subtitle.Text = m.Subtitle;
             _notes.Text = m.Notes; _copyright.Text = m.Copyright;
             _body.Text = doc.Body;
 
@@ -320,7 +342,7 @@ internal sealed class SongEditorView : WorkspaceTaskView
             });
 
             _conflict = null;
-            _durationError.IsVisible = _capoError.IsVisible = false;
+            _durationError.IsVisible = false;
             _warnings.Text = warnings is { Count: > 0 }
                 ? "Imported draft — review before saving:\n• " + string.Join("\n• ", warnings)
                 : null;
@@ -330,11 +352,28 @@ internal sealed class SongEditorView : WorkspaceTaskView
         {
             _populating = false;
         }
+        RefreshAudioRows();
         UpdateChrome();
+        RefreshReaderValues();
         // a reload/new doc is the one non-typing content change — refresh
         // the open preview now rather than through the keystroke timer
         if (_previewEnabled)
             _refreshPreview?.Invoke();
+    }
+
+    /// <summary>Read-only mirrors of the reader-controlled display values:
+    /// the capo override (or the chart's own capo), the remembered
+    /// transpose and the shared Simplify flag. Re-read on load and when the
+    /// details panel opens so a reader change shows on return.</summary>
+    private void RefreshReaderValues()
+    {
+        var view = _f.Preferences.GetSongView(_doc.Id);
+        _capoView.Text = (view.CapoOverride ?? _doc.Metadata.Capo ?? 0).ToString();
+        var transpose = _f.Preferences.GetTranspose(_doc.Id);
+        _transposeView.Text = transpose > 0 ? $"+{transpose}" : transpose.ToString();
+        _simplify = view.Simplify;
+        if (_simplifyBox is not null)
+            _simplifyBox.IsChecked = _simplify;
     }
 
     private void AddLegacyRow(string origin, string value) => AddFieldRow(new FieldRow
@@ -382,45 +421,27 @@ internal sealed class SongEditorView : WorkspaceTaskView
         return false;
     }
 
-    private bool TryCapo(out int? capo)
-    {
-        capo = null;
-        if (string.IsNullOrWhiteSpace(_capo.Text))
-        {
-            _capoError.IsVisible = false;
-            return true;
-        }
-        if (int.TryParse(_capo.Text.Trim(), out var parsed) && parsed >= 0)
-        {
-            capo = parsed;
-            _capoError.IsVisible = false;
-            return true;
-        }
-        _capoError.Text = "Capo must be a whole fret number (0 or higher).";
-        _capoError.IsVisible = true;
-        return false;
-    }
-
     private SongDocument BuildDocument()
     {
         _ = TryDuration(out var duration); // lenient for preview; save re-validates
-        _ = TryCapo(out var capo);
+        // Key/Tuning/Capo/SortTitle/SortArtist/TimeSignature are not edited
+        // here — the `with` keeps whatever the document already carries
         var m = _doc.Metadata with
         {
             Title = _title.Text,
             Artist = _artist.Text, Album = _album.Text, Year = _year.Text,
-            Key = _key.Text, Tuning = _tuning.Text, Tempo = _tempo.Text,
-            Capo = capo, SourceUrl = _sourceUrl.Text,
+            Tempo = _tempo.Text, SourceUrl = _sourceUrl.Text,
             DurationSeconds = duration,
             Tags = Split(_tags.Text),
-            Subtitle = _subtitle.Text, SortTitle = _sortTitle.Text,
-            SortArtist = _sortArtist.Text, TimeSignature = _timeSignature.Text,
+            Subtitle = _subtitle.Text,
             Copyright = _copyright.Text,
             Notes = _notes.Text,
             Credits = LegacyValues("credits"),
             Composers = LegacyValues("composer"),
             Lyricists = LegacyValues("lyricist"),
             Arrangers = LegacyValues("arranger"),
+            OriginalAudio = _originalAudio,
+            RecordedAudio = _recordedAudio,
             // user-typed pairs stay custom even when named like a typed field
             CustomFields = _rows.Where(r => r.Origin is null && r.NameInput.Text?.Trim().Length > 0)
                 .Select(r => new CustomSongField(r.NameInput.Text!.Trim(), r.ValueInput.Text ?? string.Empty))
@@ -470,6 +491,37 @@ internal sealed class SongEditorView : WorkspaceTaskView
             _pendingImages.Remove(name);
     }
 
+    /// <summary>
+    /// The combined attachments a save may write — referenced pending images
+    /// plus referenced pending audio. Returning null means "no payloads".
+    /// </summary>
+    private IReadOnlyDictionary<string, byte[]>? PendingAttachments()
+    {
+        var merged = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        if (ReferencedPendingImages() is { } images)
+            foreach (var (name, bytes) in images)
+                merged[name] = bytes;
+        foreach (var name in new[] { _originalAudio, _recordedAudio })
+            if (name is not null && _pendingAudio.TryGetValue(name, out var mp3))
+                merged[name] = mp3;
+        return merged.Count == 0 ? null : merged;
+    }
+
+    /// <summary>
+    /// Drops pending audio the saved document still references — the
+    /// repository wrote or verified those bytes, so keeping them pending
+    /// would only re-validate identical content on every later save.
+    /// </summary>
+    private void PrunePersistedAudio()
+    {
+        if (_pendingAudio.Count == 0 || _expected is null)
+            return;
+        var persisted = SongAudioReference.ReferencedFiles(_expected.Document.Metadata);
+        foreach (var name in _pendingAudio.Keys
+                     .Where(k => persisted.Contains(k, StringComparer.OrdinalIgnoreCase)).ToList())
+            _pendingAudio.Remove(name);
+    }
+
     /// <summary>Saved images overlaid with pending ones — preview needs both.</summary>
     private IReadOnlyDictionary<string, byte[]>? MergedImages()
     {
@@ -488,7 +540,7 @@ internal sealed class SongEditorView : WorkspaceTaskView
     /// <summary>Shared save validation — manual and autosave must agree.</summary>
     private string? ValidationError() =>
         string.IsNullOrWhiteSpace(_title.Text) ? "Add a title first."
-        : !TryDuration(out _) || !TryCapo(out _) ? "Fix the highlighted field first."
+        : !TryDuration(out _) ? "Fix the highlighted field first."
         : null;
 
     private async Task SaveAsync(bool asCopy)
@@ -505,20 +557,28 @@ internal sealed class SongEditorView : WorkspaceTaskView
                 return;
             }
             var gen = _editGen;
+            var wasNew = _isNew;
             var document = BuildDocument();
             if (asCopy) document = document with { Id = Guid.NewGuid() };
             // an imported sidecar rides the FIRST create — rebound to the
             // id being saved, then dropped so later saves never resend it
             var saved = await _f.Session.SaveSongAsync(
                 document, _isNew || asCopy ? null : _expected,
-                attachments: ReferencedPendingImages(),
+                attachments: PendingAttachments(),
                 initialMetadata: _initialMetadata is { } metadata
                     ? metadata with { ItemId = document.Id } : null);
             _expected = saved;
             _initialMetadata = null;
             _doc = saved.Document;
             PrunePersistedImages();
+            PrunePersistedAudio();
             _isNew = false;
+            if (wasNew)
+            {
+                var firstSaved = FirstSaved;
+                FirstSaved = null;
+                firstSaved?.Invoke();
+            }
             _conflict = null;
             Title = "Edit chart";
             if (gen == _editGen)
@@ -647,10 +707,11 @@ internal sealed class SongEditorView : WorkspaceTaskView
                 return;
             }
             var gen = _editGen;
-            var saved = await _f.Session.SaveSongAsync(BuildDocument(), _expected, attachments: ReferencedPendingImages());
+            var saved = await _f.Session.SaveSongAsync(BuildDocument(), _expected, attachments: PendingAttachments());
             _expected = saved;
             _doc = saved.Document;
             PrunePersistedImages();
+            PrunePersistedAudio();
             if (gen == _editGen)
             {
                 _dirty = false;
@@ -928,6 +989,141 @@ internal sealed class SongEditorView : WorkspaceTaskView
     }
 
     /// <summary>
+    /// One audio slot row — the slot label, an Attached/Not attached state,
+    /// and Choose MP3 / Remove actions. Filenames are generated, so the row
+    /// never shows a picked path.
+    /// </summary>
+    private View AudioSlotRow(bool original)
+    {
+        var state = new Label
+        {
+            Text = "Not attached",
+            FontSize = 12,
+            Opacity = 0.75,
+            VerticalTextAlignment = TextAlignment.Center,
+        };
+        if (original) _audioOriginalState = state; else _audioRecordedState = state;
+        var choose = new Button
+        {
+            Text = "Choose MP3",
+            FontSize = 12,
+            Padding = new Thickness(10, 0),
+            HeightRequest = 32,
+        };
+        SemanticProperties.SetDescription(choose, $"Choose {(original ? "original" : "recorded")} audio");
+        choose.Clicked += (_, _) => _ = PickAudioAsync(original);
+        var remove = new Button
+        {
+            Text = "Remove",
+            FontSize = 12,
+            Padding = new Thickness(10, 0),
+            HeightRequest = 32,
+        };
+        SemanticProperties.SetDescription(remove, $"Remove {(original ? "original" : "recorded")} audio reference");
+        remove.Clicked += (_, _) => RemoveAudio(original);
+        return new HorizontalStackLayout
+        {
+            Spacing = 8,
+            Children =
+            {
+                new Label
+                {
+                    Text = original ? "Original" : "Recorded",
+                    WidthRequest = 64,
+                    FontSize = 12,
+                    VerticalTextAlignment = TextAlignment.Center,
+                },
+                state, choose, remove,
+            },
+        };
+    }
+
+    private void RefreshAudioRows()
+    {
+        if (_audioOriginalState is not null)
+            _audioOriginalState.Text = _originalAudio is not null ? "Attached" : "Not attached";
+        if (_audioRecordedState is not null)
+            _audioRecordedState.Text = _recordedAudio is not null ? "Attached" : "Not attached";
+    }
+
+    /// <summary>
+    /// Pick an MP3 into a slot: bounded read, format check, then a generated
+    /// leaf name — the picked path never survives in the library. Removing
+    /// or replacing only changes the reference; the old file stays on disk.
+    /// </summary>
+    private async Task PickAudioAsync(bool original)
+    {
+        FileResult? file;
+        try
+        {
+            file = await FilePicker.Default.PickAsync(new PickOptions
+            {
+                PickerTitle = "Choose an MP3",
+                FileTypes = new FilePickerFileType(new Dictionary<DevicePlatform, IEnumerable<string>>
+                {
+                    [DevicePlatform.WinUI] = new[] { ".mp3" },
+                    [DevicePlatform.Android] = new[] { "audio/mpeg" },
+                }),
+            });
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Couldn't open the audio: {ex.Message}");
+            return;
+        }
+        if (file is null)
+            return;
+
+        var buffer = new byte[SongAudioReference.MaxBytes + 1];
+        int size;
+        try
+        {
+            await using var stream = await file.OpenReadAsync();
+            size = 0;
+            while (size < buffer.Length)
+            {
+                var n = await stream.ReadAsync(buffer.AsMemory(size));
+                if (n == 0) break;
+                size += n;
+            }
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Couldn't read the audio: {ex.Message}");
+            return;
+        }
+        if (size > SongAudioReference.MaxBytes || !SongAudioReference.IsUsable(buffer.AsSpan(0, size)))
+        {
+            SetStatus("That file can't be used — pick an MP3 up to 25 MB.");
+            return;
+        }
+
+        var name = SongAudioReference.NewFileName();
+        _pendingAudio[name] = buffer.AsSpan(0, size).ToArray();
+        // drop a replaced slot's own pending payload — unreferenced pending
+        // bytes can never become files anyway
+        var previous = original ? _originalAudio : _recordedAudio;
+        if (previous is not null && !string.Equals(previous, name, StringComparison.OrdinalIgnoreCase))
+            _pendingAudio.Remove(previous);
+        if (original) _originalAudio = name; else _recordedAudio = name;
+        RefreshAudioRows();
+        MarkDirty();
+        SetStatus($"{(original ? "Original" : "Recorded")} audio attached — it saves beside the chart.");
+    }
+
+    private void RemoveAudio(bool original)
+    {
+        var current = original ? _originalAudio : _recordedAudio;
+        if (current is null)
+            return;
+        _pendingAudio.Remove(current);
+        if (original) _originalAudio = null; else _recordedAudio = null;
+        RefreshAudioRows();
+        MarkDirty();
+        SetStatus("Audio reference removed — the file itself stays in the library.");
+    }
+
+    /// <summary>
     /// Apply a Core splice only when the body still matches the captured
     /// source in the SAME representation — a chart that moved while the
     /// dialog was up aborts instead of splicing into stale offsets. The
@@ -1031,6 +1227,27 @@ internal sealed class SongEditorView : WorkspaceTaskView
     private SongSnapshot PreviewSnapshot() =>
         new(BuildDocument(), string.Empty, string.Empty, MergedImages());
 
+    /// <summary>Live reader view settings read on every preview render —
+    /// transpose, capo override, flat spelling and Simplify all mirror the
+    /// reader's saved view for this chart.</summary>
+    private (int Transpose, int? Capo, bool PreferFlats, bool Simplify) PreviewViewSettings()
+    {
+        var view = _f.Preferences.GetSongView(_doc.Id);
+        return (_f.Preferences.GetTranspose(_doc.Id), view.CapoOverride, view.PreferFlats, view.Simplify);
+    }
+
+    /// <summary>The shared reader-view flag — persists immediately without
+    /// touching the draft's dirty state, then re-renders the preview.</summary>
+    private void SetSimplify(bool on)
+    {
+        var view = _f.Preferences.GetSongView(_doc.Id);
+        if (view.Simplify == on)
+            return;
+        _f.Preferences.SetSongView(_doc.Id, view with { Simplify = on });
+        _simplify = on;
+        _refreshPreview?.Invoke();
+    }
+
     /// <summary>
     /// Preview toggle: the WebView is created lazily on first use and lives
     /// in the second column of <see cref="_work"/>. The 900 px rule
@@ -1043,7 +1260,38 @@ internal sealed class SongEditorView : WorkspaceTaskView
         var created = _previewEnabled && _preview is null;
         if (created)
         {
-            _preview = NativeSheetPreview.Create(PreviewSnapshot, out _refreshPreview);
+            _preview = NativeSheetPreview.Create(PreviewSnapshot, out _refreshPreview, PreviewViewSettings);
+            // compact Simplify check is the pane's first row — the saved
+            // flag is shared with the reader, so one toggle drives both
+            _simplifyBox = new CheckBox
+            {
+                IsChecked = _simplify,
+                WidthRequest = 36,
+                MinimumWidthRequest = 0,
+                HorizontalOptions = LayoutOptions.Start,
+                VerticalOptions = LayoutOptions.Center,
+            };
+            SemanticProperties.SetDescription(_simplifyBox, "Simplify chords to the bare root");
+            ToolTipProperties.SetText(_simplifyBox, "Show bare chord roots — shared with the reader's view");
+            _simplifyBox.CheckedChanged += (_, e) => SetSimplify(e.Value);
+            var head = new Grid
+            {
+                ColumnSpacing = 6,
+                Padding = new Thickness(8, 2),
+                ColumnDefinitions =
+                {
+                    new ColumnDefinition(new GridLength(36)),
+                    new ColumnDefinition(GridLength.Star),
+                },
+            };
+            head.Add(_simplifyBox, 0, 0);
+            head.Add(new Label
+            {
+                Text = "Simplify",
+                FontSize = 12,
+                VerticalTextAlignment = TextAlignment.Center,
+                LineBreakMode = LineBreakMode.WordWrap,
+            }, 1, 0);
             // thin themed rail between source and rendered — palette, not a new color
             var rail = new BoxView { WidthRequest = 1 };
             rail.SetAppThemeColor(VisualElement.BackgroundColorProperty,
@@ -1057,7 +1305,19 @@ internal sealed class SongEditorView : WorkspaceTaskView
                 },
             };
             column.Add(rail, 0, 0);
-            column.Add(_preview, 1, 0);
+            // Star row gives the WebView real height — a stack layout would
+            // collapse it to zero
+            var pane = new Grid
+            {
+                RowDefinitions =
+                {
+                    new RowDefinition(GridLength.Auto),
+                    new RowDefinition(GridLength.Star),
+                },
+            };
+            pane.Add(head, 0, 0);
+            pane.Add(_preview, 0, 1);
+            column.Add(pane, 1, 0);
             _previewHost.Content = column;
         }
         ApplyPreviewLayout();

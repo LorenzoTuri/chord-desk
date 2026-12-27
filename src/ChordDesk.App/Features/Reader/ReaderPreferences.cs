@@ -6,9 +6,10 @@ namespace ChordDesk.App.Features.Reader;
 /// <summary>
 /// A chart's saved reader view — page spread, font scale, chord naming,
 /// paged/continuous mode, optional capo override (display only; the .cho
-/// file is never touched), flat spelling, keep-awake and whether the tools
-/// strip was open. Persisted per song id as JSON under
-/// <c>reader.view.{id}</c>.
+/// file is never touched), flat spelling, keep-awake (legacy; the reader
+/// now always keeps the screen on while active), whether the tools strip
+/// was open and chord simplification. Persisted per song id as JSON under
+/// <c>reader.view.{id}</c>; <see cref="Simplify"/> defaults for older blobs.
 /// </summary>
 internal sealed record SongReaderViewState(
     int PreferredPages,
@@ -18,7 +19,8 @@ internal sealed record SongReaderViewState(
     int? CapoOverride,
     bool PreferFlats,
     bool KeepAwake,
-    bool ToolsOpen);
+    bool ToolsOpen,
+    bool Simplify = false);
 
 /// <summary>
 /// Reader preferences persisted between sessions (font size, chord naming,

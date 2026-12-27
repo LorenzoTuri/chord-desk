@@ -536,4 +536,67 @@ public class DriveLibraryExchangeTests
         }
         finally { TryDelete(localDir); TryDelete(remoteDir); TryDelete(temp); }
     }
+
+    [Fact]
+    public async Task Deletion_only_exchange_uploads_a_zip_with_the_marker_and_no_song()
+    {
+        var localDir = NewDir(); var remoteDir = NewDir(); var temp = NewDir();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var deleted = DateTimeOffset.UtcNow;
+
+            // local: only the tombstone — the song is already gone.
+            using var local = LocalLibrary(localDir, Array.Empty<(string, string)>());
+            File.WriteAllBytes(Path.Combine(local.SongsPath, SongDeletionCodec.FileName(songId)),
+                SongDeletionCodec.Write(new SongDeletion(songId, deleted)));
+
+            // remote: a live copy stamped BEFORE the deletion — trusted, stale.
+            byte[] remoteArchive;
+            using (var remote = new FileLibraryRepository(remoteDir))
+            {
+                remote.Initialize();
+                var chart = Utf8NoBom.GetBytes(SongSource(songId, "Old Song"));
+                File.WriteAllBytes(Path.Combine(remote.SongsPath, $"{songId:D}.cho"), chart);
+                File.WriteAllBytes(Path.Combine(remote.SongsPath, SyncItemMetadataCodec.FileName(songId)),
+                    SyncItemMetadataCodec.Write(SyncItemMetadataCodec.RecordContent(
+                        new SyncItemMetadata(SyncItemKind.Song, songId, null, null),
+                        chart, deleted.AddHours(-2))));
+                using var memory = new MemoryStream();
+                await remote.ExportArchiveAsync(memory);
+                remoteArchive = memory.ToArray();
+            }
+
+            var drive = new FakeDrive { ArchiveBytes = remoteArchive };
+            var host = CreateHost(drive);
+
+            using var preview = await host.PreviewAsync(local, temp);
+            Assert.Contains(preview.Entries, e => e.ItemId == songId
+                && e.Direction == FolderExchangeDirection.DeleteOnSharedFolder);
+
+            var result = await host.ApplyAsync(local, preview);
+            Assert.True(result.Uploaded);
+            Assert.Single(drive.Requests, r => r.Method == "PUT");
+
+            // the uploaded ZIP carries the tombstone and the stale song is
+            // gone — Trash contents never leave the staging dir.
+            Assert.NotNull(drive.UploadedBytes);
+            using var merged = new ZipArchive(new MemoryStream(drive.UploadedBytes!), ZipArchiveMode.Read);
+            var names = merged.Entries.Select(e => e.FullName).ToList();
+            Assert.Contains($"Songs/{songId:D}.deleted.json", names);
+            Assert.DoesNotContain($"Songs/{songId:D}.cho", names);
+            Assert.DoesNotContain(names, n => n.Contains("Trash", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(deleted, SongDeletionCodec.Read(
+                ReadEntry(merged, $"Songs/{songId:D}.deleted.json"), songId).DeletedAtUtc);
+        }
+        finally { TryDelete(localDir); TryDelete(remoteDir); TryDelete(temp); }
+    }
+
+    private static byte[] ReadEntry(ZipArchive zip, string name)
+    {
+        var entry = zip.GetEntry(name) ?? throw new InvalidDataException($"missing entry {name}");
+        using var memory = new MemoryStream();
+        entry.Open().CopyTo(memory);
+        return memory.ToArray();
+    }
 }

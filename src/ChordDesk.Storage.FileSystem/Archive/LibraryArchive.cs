@@ -12,8 +12,9 @@ namespace ChordDesk.Storage.FileSystem.Archive;
 /// <summary>
 /// Single-file library transfer. Archives contain exactly `library.json`,
 /// flat `Songs/*.cho`, safe-named `Songs/*.png`, `<guid>.metadata.json`
-/// sidecars and `Setlists/*.json` — no Trash/tombstones, settings or temp
-/// state. Export takes an inventory, hashes each source file before and
+/// sidecars, `<guid>.deleted.json` deletion tombstones and
+/// `Setlists/*.json` — no Trash, settings or temp state. Export takes an
+/// inventory, hashes each source file before and
 /// after writing under the repository's mutation gate and aborts if the
 /// file set or any byte changed mid-export. Restore extracts to a sibling
 /// staging directory — counting every zip entry, rejecting symlinks,
@@ -54,6 +55,45 @@ public static class LibraryArchive
             // write is caught — the streamed hash must match what we hashed.
             var initial = HashAll(repo, files, cancellationToken);
 
+            // Each unambiguous song's canonical resource list, keyed by its
+            // sidecar's archive-relative path — a real sidecar lacking or
+            // carrying a stale list gets enriched INSIDE the archive only
+            // (date, fingerprint and properties preserved; the local file
+            // is never touched). Charts are re-read through the bounded
+            // verified bytes — never through the sidecar's own claims.
+            var songResources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+            var ambiguousResources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var chartPath in files.Where(p =>
+                p.EndsWith(LibraryFileLayout.SongExtension, StringComparison.OrdinalIgnoreCase)
+                && Path.GetDirectoryName(p)!.Equals(repo.SongsPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var chartBytes = File.ReadAllBytes(chartPath);
+                    // bytes changed since the inventory hash — skip the
+                    // enrichment source; the write loop's own hash check
+                    // still aborts the export on the same drift
+                    if (!string.Equals(FileLibraryRepository.RevisionOf(chartBytes), initial[chartPath], StringComparison.Ordinal))
+                        continue;
+                    var document = ChordProCodec.Parse(
+                        FileLibraryRepository.DecodeUtf8(chartBytes), Path.GetFileName(chartPath));
+                    if (document.Id == Guid.Empty)
+                        continue;
+                    var key = (LibraryFileLayout.SongsDirectory + "/" + SyncItemMetadataCodec.FileName(document.Id))
+                        .Normalize(NormalizationForm.FormC);
+                    if (!songResources.TryAdd(key, SongResources.ReferencedFiles(document)))
+                        ambiguousResources.Add(key); // a second chart claims the id — skip both
+                }
+                catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException
+                    or IOException or UnauthorizedAccessException)
+                {
+                    // unreadable chart — no enrichment source for its id
+                }
+            }
+            foreach (var key in ambiguousResources)
+                songResources.Remove(key);
+
             // Existing sidecars travel as-is; songs/setlists WITHOUT one get
             // a generated sidecar inside the archive only (first-party stamp
             // + the file's mtime as a best-effort instant), so every
@@ -73,14 +113,80 @@ public static class LibraryArchive
                     cancellationToken.ThrowIfCancellationRequested();
                     var relative = EntryName(repo.Root, path);
                     var leaf = Path.GetFileName(path);
-                    var entry = zip.CreateEntry(relative, CompressionLevel.Optimal);
-                    entry.LastWriteTime = File.GetLastWriteTimeUtc(path);
+                    var limit = PortableLibraryFileRules.EntryByteLimit(leaf);
                     repo.EnsureNoReparsePoints(path);
                     using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    using var sink = entry.Open();
-                    var limit = PortableLibraryFileRules.EntryByteLimit(leaf);
 
-                    if (SidecarCandidateKind(relative, leaf) is { } candidateKind)
+                    // An MP3 is validated BEFORE its entry exists — the exact
+                    // bytes matching the captured inventory hash must also
+                    // pass the same check restore applies, or the whole
+                    // export aborts rather than shipping a rejectable ZIP.
+                    byte[]? audioBytes = null;
+                    if (leaf.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase))
+                    {
+                        using var capture = new MemoryStream();
+                        var captured = CopyHashing(source, capture, limit, path, cancellationToken);
+                        if (!string.Equals(captured, initial[path], StringComparison.Ordinal))
+                            throw new IOException($"Library file '{path}' changed during export — the archive was aborted.");
+                        audioBytes = capture.ToArray();
+                        if (!SongAudioReference.IsUsable(audioBytes))
+                            throw new InvalidDataException(
+                                $"Audio attachment '{leaf}' is not a valid MP3.");
+                    }
+
+                    var entry = zip.CreateEntry(relative, CompressionLevel.Optimal);
+                    entry.LastWriteTime = File.GetLastWriteTimeUtc(path);
+                    using var sink = entry.Open();
+
+                    if (audioBytes is not null)
+                    {
+                        sink.Write(audioBytes, 0, audioBytes.Length);
+                    }
+                    else if (relative.StartsWith(LibraryFileLayout.SongsDirectory + "/", StringComparison.OrdinalIgnoreCase)
+                        && leaf.EndsWith(SyncItemMetadataCodec.FileSuffix, StringComparison.OrdinalIgnoreCase)
+                        && songResources.TryGetValue(relative.Normalize(NormalizationForm.FormC), out var wanted))
+                    {
+                        // A real song sidecar: copy its exact bytes — unless a
+                        // valid read shows the resource list missing or stale,
+                        // then the archive gets the same sidecar with the
+                        // canonical list (date/stamp/properties preserved,
+                        // the local file untouched).
+                        using var capture = new MemoryStream();
+                        var captured = CopyHashing(source, capture, limit, path, cancellationToken);
+                        if (!string.Equals(captured, initial[path], StringComparison.Ordinal))
+                            throw new IOException($"Library file '{path}' changed during export — the archive was aborted.");
+                        var raw = capture.ToArray();
+                        var enriched = raw;
+                        var stem = leaf[..^SyncItemMetadataCodec.FileSuffix.Length];
+                        if (Guid.TryParseExact(stem, "D", out var sidecarId))
+                        {
+                            SyncItemMetadata? meta = null;
+                            try
+                            {
+                                meta = SyncItemMetadataCodec.Read(raw, SyncItemKind.Song, sidecarId);
+                            }
+                            catch (Exception ex) when (ex is InvalidDataException or JsonException
+                                or ArgumentException)
+                            {
+                                // malformed/wrong-id sidecar — raw copy, as before
+                            }
+                            var declared = meta?.Resources ?? (IReadOnlyList<string>)Array.Empty<string>();
+                            if (meta is not null && !declared.SequenceEqual(wanted, StringComparer.OrdinalIgnoreCase))
+                            {
+                                // an over-bound rewrite refuses the export —
+                                // the same bound synthesized sidecars hold
+                                enriched = SyncItemMetadataCodec.Write(meta with
+                                {
+                                    Resources = wanted.Count > 0 ? wanted : null,
+                                });
+                                generatedBytes += enriched.Length - raw.Length;
+                                if (sourceBytes + generatedBytes > MaxExpandedBytes)
+                                    throw new IOException("The library exceeds the 100 MiB export limit.");
+                            }
+                        }
+                        sink.Write(enriched, 0, enriched.Length);
+                    }
+                    else if (SidecarCandidateKind(relative, leaf) is { } candidateKind)
                     {
                         // Songs/setlists capture their bounded bytes so the
                         // exact exported content also feeds sidecar
@@ -162,6 +268,7 @@ public static class LibraryArchive
         int fileCount, long sourceBytes, ref long generatedBytes)
     {
         Guid id;
+        IReadOnlyList<string>? resources = null;
         try
         {
             if (kind == SyncItemKind.Song)
@@ -172,6 +279,7 @@ public static class LibraryArchive
                 if (string.IsNullOrWhiteSpace(document.Metadata.Title))
                     return; // unsaveable on the other side — no stub for it
                 id = document.Id;
+                resources = SongResources.ReferencedFiles(document);
             }
             else
             {
@@ -194,7 +302,9 @@ public static class LibraryArchive
 
         var sidecarBytes = SyncItemMetadataCodec.Write(
             SyncItemMetadataCodec.RecordContent(
-                new SyncItemMetadata(kind, id, null, null), bytes, changedAtUtc));
+                new SyncItemMetadata(kind, id, null, null,
+                    Resources: resources is { Count: > 0 } ? resources : null),
+                bytes, changedAtUtc));
         generatedBytes += sidecarBytes.Length;
         if (fileCount + generated.Count + 1 > MaxEntries)
             throw new IOException($"The library has more than {MaxEntries} files — too large to export.");
@@ -217,8 +327,11 @@ public static class LibraryArchive
         files.AddRange(EnumerateFlat(repo.SongsPath, LibraryFileLayout.SongPattern));
         files.AddRange(EnumerateFlat(repo.SetlistsPath, LibraryFileLayout.SetlistPattern));
         // Sync sidecars travel beside their items — Setlists/*.json already
-        // matches them; Songs needs its own metadata pattern.
+        // matches them; Songs needs its own metadata pattern. Deletion
+        // tombstones travel too — a deleted song's marker must survive the
+        // trip so older copies elsewhere stay deleted.
         files.AddRange(EnumerateFlat(repo.SongsPath, LibraryFileLayout.MetadataPattern));
+        files.AddRange(EnumerateFlat(repo.SongsPath, LibraryFileLayout.DeletionPattern));
         // Chart images travel with their charts — only safe flat leaf names
         // (anything else is skipped on export, same rule as on restore).
         files.AddRange(EnumerateFlat(repo.SongsPath, LibraryFileLayout.ImagePattern)
@@ -240,6 +353,33 @@ public static class LibraryArchive
             if (total > MaxExpandedBytes)
                 throw new IOException("The library exceeds the 100 MiB export limit.");
         }
+
+        // MP3 attachments travel only when a live chart references them —
+        // orphaned or deleted-chart audio is never exported. The charts in
+        // `files` were already reparse-checked and size-capped above; the
+        // found MP3s run the same per-file and aggregate caps.
+        var audioRefs = PortableLibraryFileRules.FindReferencedAudioFiles(
+            files.Where(p => p.EndsWith(LibraryFileLayout.SongExtension, StringComparison.OrdinalIgnoreCase)
+                && Path.GetDirectoryName(p)!.Equals(repo.SongsPath, StringComparison.OrdinalIgnoreCase)),
+            cancellationToken);
+        foreach (var name in audioRefs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var audio = Path.Combine(repo.SongsPath, name);
+            if (!File.Exists(audio))
+                continue; // referenced but absent — the chart still travels
+            repo.EnsureNoReparsePoints(audio);
+            var length = new FileInfo(audio).Length;
+            var limit = PortableLibraryFileRules.EntryByteLimit(name);
+            if (length > limit)
+                throw new IOException($"Library file '{audio}' exceeds the {FormatLimit(limit)} limit.");
+            total += length;
+            if (total > MaxExpandedBytes)
+                throw new IOException("The library exceeds the 100 MiB export limit.");
+            files.Add(audio);
+        }
+        if (files.Count > MaxEntries)
+            throw new IOException($"The library has more than {MaxEntries} files — too large to export.");
 
         files.Sort(StringComparer.OrdinalIgnoreCase);
         totalBytes = total;
@@ -327,6 +467,14 @@ public static class LibraryArchive
                         throw new InvalidDataException(
                             $"Archive image 'Songs/{Path.GetFileName(png)}' is not a PNG file — rejected.");
                 }
+                // Extracted MP3s must pass the bounded format check — the
+                // archive shape guarantees the name, this the payload.
+                foreach (var mp3 in Directory.EnumerateFiles(stagedSongs, LibraryFileLayout.AudioPattern))
+                {
+                    if (!SongAudioReference.IsUsable(File.ReadAllBytes(mp3)))
+                        throw new InvalidDataException(
+                            $"Archive audio 'Songs/{Path.GetFileName(mp3)}' is not an MP3 file — rejected.");
+                }
             }
 
             // Validate by scanning the staged copy with a real repository:
@@ -356,6 +504,7 @@ public static class LibraryArchive
             // matching kind — orphaned or mismatched metadata rejects.
             ValidateMetadata(staging, LibraryFileLayout.SongsDirectory, SyncItemKind.Song, songIds, cancellationToken);
             ValidateMetadata(staging, LibraryFileLayout.SetlistsDirectory, SyncItemKind.Setlist, setlistIds, cancellationToken);
+            ValidateDeletions(staging, cancellationToken);
 
             var warnings = new List<string>();
             foreach (var setlist in snapshot.Setlists)
@@ -473,8 +622,25 @@ public static class LibraryArchive
         var name = parts[1];
         PortableLibraryFileRules.ValidateFileName(name, fullName);
 
+        // MP3 attachments are the only *.mp3 allowed anywhere — under Songs/
+        // with the generated leaf shape only, canonically rebound.
+        if (name.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!dir.Equals(LibraryFileLayout.SongsDirectory, StringComparison.OrdinalIgnoreCase)
+                || !SongAudioReference.IsSafeFileName(name))
+                throw new InvalidDataException($"Audio attachment '{fullName}' must be 'Songs/audio-<guid>.mp3'.");
+            var audioId = Guid.ParseExact(name.AsSpan("audio-".Length, 32), "N");
+            return LibraryFileLayout.SongsDirectory + $"/audio-{audioId:N}.mp3";
+        }
         // Sync sidecars are the only *.json allowed under Songs/ and the only
         // non-setlist *.json under Setlists/ — the stem must be the item GUID.
+        if (LibraryFileLayout.IsDeletionName(name))
+        {
+            if (!dir.Equals(LibraryFileLayout.SongsDirectory, StringComparison.OrdinalIgnoreCase)
+                || !SongDeletionCodec.TryGetId(name, out var deletedId))
+                throw new InvalidDataException($"Deletion tombstone name '{fullName}' must be 'Songs/<guid>{SongDeletionCodec.FileSuffix}'.");
+            return LibraryFileLayout.SongsDirectory + "/" + SongDeletionCodec.FileName(deletedId);
+        }
         if (LibraryFileLayout.IsMetadataName(name)
             && (dir.Equals(LibraryFileLayout.SongsDirectory, StringComparison.OrdinalIgnoreCase)
                 || dir.Equals(LibraryFileLayout.SetlistsDirectory, StringComparison.OrdinalIgnoreCase)))
@@ -492,7 +658,7 @@ public static class LibraryArchive
             return LibraryFileLayout.SongsDirectory + "/" + name;
         if (dir.Equals(LibraryFileLayout.SetlistsDirectory, StringComparison.OrdinalIgnoreCase) && name.EndsWith(LibraryFileLayout.SetlistExtension, StringComparison.OrdinalIgnoreCase))
             return LibraryFileLayout.SetlistsDirectory + "/" + name;
-        throw new InvalidDataException($"Unexpected archive path '{fullName}' — only library.json, Songs/*.cho, flat Songs/*.png, Songs|Setlists/<guid>.metadata.json and Setlists/*.json are allowed.");
+        throw new InvalidDataException($"Unexpected archive path '{fullName}' — only library.json, Songs/*.cho, flat Songs/*.png, Songs/audio-<guid>.mp3, Songs/<guid>.deleted.json, Songs|Setlists/<guid>.metadata.json and Setlists/*.json are allowed.");
     }
 
     /// <summary>Human-readable limit for error messages (whole MiB or KiB).</summary>
@@ -521,6 +687,24 @@ public static class LibraryArchive
             if (!knownIds.Contains(id))
                 throw new InvalidDataException($"Metadata sidecar '{Path.GetFileName(path)}' has no matching item.");
             _ = SyncItemMetadataCodec.Read(File.ReadAllBytes(path), kind, id);
+        }
+    }
+
+    /// <summary>Every staged tombstone must parse as its own song id —
+    /// a marker is legal with or without a matching chart, but malformed
+    /// deletion JSON refuses the whole archive.</summary>
+    private static void ValidateDeletions(string staging, CancellationToken cancellationToken)
+    {
+        var dir = Path.Combine(staging, LibraryFileLayout.SongsDirectory);
+        if (!Directory.Exists(dir))
+            return;
+        foreach (var path in Directory.EnumerateFiles(dir, LibraryFileLayout.DeletionPattern))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(path);
+            if (!SongDeletionCodec.TryGetId(name, out var id))
+                throw new InvalidDataException($"Deletion tombstone '{name}' must be '<guid>{SongDeletionCodec.FileSuffix}'.");
+            _ = SongDeletionCodec.Read(File.ReadAllBytes(path), id);
         }
     }
 

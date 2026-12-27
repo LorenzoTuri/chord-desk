@@ -60,7 +60,10 @@ because the library root can switch at runtime.
   `TryGetRelativeImage` returns leaf + optional quoted `title=` caption in
   either order or on a bare name; ASCII/device-safe flat leaf names,
   anchored `FindRelativePaths` that skips literal image text inside
-  notation blocks, 8-image cap), `LibrarySearch` (folded token ranking + conservative single-edit typo
+  notation blocks, 8-image cap),
+  `SongAudioReference` (the two MP3 slots — strict `audio-<guidN>.mp3`
+  leaf names, a bounded ID3/MPEG Layer III plausibility check at a 25 MB
+  cap, `ReferencedFiles` returning the metadata's safe names), `LibrarySearch` (folded token ranking + conservative single-edit typo
   fallback), `ISongMetadataLookup`/`RecordingSuggestion`,
   `Core/Chords/`: `GuitarTuning` (six-entry catalog — standard, drop-D,
   half-down, DADGAD, open-D, open-G — `TryResolve` maps id/alias/spelled
@@ -93,7 +96,11 @@ because the library root can switch at runtime.
   version marker, `Songs/`, `Setlists/`, `Trash/`, `Data.lock` beside the root,
   SHA-256 revisions, atomic same-directory writes, gated scan/mutations,
   reparse-point rejection, duplicate alias/ID exclusion, create-only PNG
-  chart-image attachments loaded through `SongSnapshot.Images`, and revision
+  chart-image attachments loaded through `SongSnapshot.Images`, create-only
+  referenced MP3 audio attachments (validated payloads, exact-match
+  occupied-path refusal, never auto-pruned) plus the bounded read-only
+  `OpenSongAudioAsync` playback stream that re-verifies the live chart
+  still references the leaf, and revision
   checks on song and setlist updates/deletes) implements
   `ILibraryStorage`; `PrepareRestoreAsync`/`ApplyRestoreAsync` forward to
   `Archive/LibraryArchive` and reject any `IPreparedLibraryRestore` handle
@@ -149,10 +156,69 @@ because the library root can switch at runtime.
   differences rather than replacing conflicting versions. The same
   provider also implements `IStagedFolderLibraryExchange` for
   provider-owned staging trees.
+  Audio never rides loose: the Songs scan skips `*.mp3` on the first pass,
+  then re-tracks only the generated names an existing chart's parsed
+  metadata references, and each item's `Files` list carries usable
+  referenced MP3s ahead of the sidecar so bytes compare and travel with
+  the chart — orphans and corrupt payloads stay put on both sides.
+  `LibraryArchive` holds the same bar on write: an MP3 entry is created
+  only after its hash-matched captured bytes pass `IsUsable`, so a
+  corrupt referenced attachment aborts the whole export instead of
+  producing an archive restore would reject.
   A shared folder's `library.json` carries a unique exchange ID. Writers
   use the same exclusive sibling lock the library repository uses, then
   publish each new file with a same-directory rename that refuses to
   overwrite. If a run is interrupted, preview again to see what landed.
+- **Deletion tombstones** (`SongDeletion`/`SongDeletionCodec`,
+  `Core/Sync/`): deleting a song writes a permanent
+  `Songs/<guid>.deleted.json` marker (`formatVersion:"1.0"`, `songId`,
+  `deletedAtUtc`; ≤4 KiB) under the mutation gate BEFORE
+  `MoveItemToTrash` runs — the recorded instant is `UtcNow` never earlier
+  than a valid existing marker, and an unsafe or malformed marker refuses
+  the delete rather than being replaced. Markers are kept indefinitely so
+  a restored chart can coexist with them and no stale copy resurrects;
+  deletions predating this feature carry no marker and are never inferred
+  from Trash or missing files — re-delete to record one.
+  `LibraryArchive` enumerates, whitelists and canonicalizes markers like
+  any Songs file (they are never synthesized as sidecars) and refuses an
+  archive whose staged tombstone fails `Read` against its own name id,
+  even with no matching chart. `FolderLibraryExchange` parses every
+  `Songs/*.deleted.json` into the inventory's deletion table — a
+  malformed marker fails the whole scan — then plans tombstoned ids
+  separately from the add-only path: the latest valid deletion wins, a
+  live copy needs a TRUSTED sidecar instant (first-party `sha256:` stamp
+  that still matches the chart bytes — opaque imported stamps and stale
+  stamps are unknown and conflict with zero side effects), a stale live
+  copy (≤ deletion instant) plans a reviewed soft-delete of chart +
+  sidecar + exclusive companion resources to that side's Trash after the
+  marker lands (shared files stay; setlist refs stay dangling — details
+  under exclusive-resource cleanup below), a strictly newer live copy restores
+  through the normal add path, two newer copies fall back to the ordinary
+  equality/conflict rule, and every side lacking the latest marker
+  records it. Four appended `FolderExchangeDirection` values carry these
+  reviewed rows (`DeleteOn`/`RecordDeletionOn` × `SharedFolder`/`Device`);
+  apply counts them in the change total and the Drive adapter counts them
+  as outbound/inbound (a deletion-only outbound still uploads the merged
+  ZIP; staging keeps the marker and excludes Trash).
+- **Exclusive-resource Trash cleanup** (`SongResourceCleanup`,
+  `Storage.FileSystem/`): when a chart is deleted — locally or via a
+  reviewed exchange apply — its referenced companions (safe PNG leaves
+  from `{image:…}` + the two audio slots) move with it only if NO other
+  chart on that side still references them. Exclusivity is proven by
+  parsing every OTHER `.cho` in the same flat `Songs` folder — including
+  titleless and duplicate files, never the catalog — and the list always
+  comes from the chart bytes themselves (verified disk bytes locally,
+  `item.Files[^1]` in a reviewed apply), never from sidecar claims. Any
+  unreadable, reparse, oversized or unparseable sibling collapses the
+  answer to empty: a shared or unprovable file is always left behind.
+  Companions are further restricted to real verified payloads (sync:
+  tracked previewed files whose bytes re-verify at move time, minus any
+  leaf a planned incoming song on the same target will still need). The
+  ordered move is sidecar → companions → chart, all restored in reverse
+  on failure: no companions keeps the flat unique-name Trash convention,
+  with companions everything lands in one `Trash/<item-id>.<guidN>/`
+  folder under the original leaf names. Detaching a slot and setlist
+  deletes never collect files.
 - `src/ChordDesk.App/` — .NET MAUI app (plain `Microsoft.NET.Sdk`),
   `net11.0-windows10.0.19041.0` (Windows only) and `net11.0-android`
   (min API 29). The UI is fully native MAUI under `Native/`; feature
@@ -612,9 +678,11 @@ release key, or run the profile command in the VS terminal.
   during export aborts rather than shipping a mixed snapshot. The app
   stages the zip to a temp file before the save picker opens.
 - **Entry policy** (restore): only `library.json`, flat `Songs/*.cho`,
-  `Setlists/*.json`, and flat `Songs/*.png` whose leaf passes the
+  `Setlists/*.json`, flat `Songs/*.png` whose leaf passes the
   ASCII/device-name image-name rules (staged PNG payloads are then verified
-  structurally — signature + IHDR — before the staged scan); rejects
+  structurally — signature + IHDR — before the staged scan), and flat
+  `Songs/audio-<guidN>.mp3` attachments (staged payloads verified through
+  `SongAudioReference.IsUsable`); rejects
   `..`/empty segments, `\`, `:`/absolute paths,
   nesting, wrong extensions, trailing space/dot names (basename too),
   Windows-invalid characters, reserved DOS device basenames
@@ -691,9 +759,16 @@ Canonical form:
   imported stamps travel verbatim on the first save; existing properties
   are kept on update; a malformed, oversized or redirected physical
   sidecar is left untouched rather than rewritten; a fresh item refuses
-  an occupied sidecar path. Deletes move the sidecar to Trash with the
-  item. Libraries from older builds simply lack sidecars until items are
-  next saved — scans never backfill.
+  an occupied sidecar path. Song sidecars additionally carry a
+  `resources` list — the flat safe PNG/MP3 leaf names
+  `SongResources.ReferencedFiles(document)` computes from the chart
+  itself (≤10 distinct names; write validates, read rejects invalid
+  input; absent/`null` on legacy sidecars means "unknown"). The list is
+  re-derived on every save — including over an imported stamp, whose
+  date/properties/fingerprint still travel verbatim — so a stale
+  declaration never survives a save. Deletes move the sidecar to Trash
+  with the item. Libraries from older builds simply lack sidecars until
+  items are next saved — scans never backfill.
 - **Dates are bookkeeping, not arbitration.** `changedAtUtc` is shown in
   conflict warnings (`This device: …; Other copy: …`, `unknown` when
   absent or when a first-party stamp proves the stamp predates an
@@ -703,8 +778,13 @@ Canonical form:
   signature, so a save- or export-generated stamp can never manufacture a
   conflict; stamped-with-properties or opaque sidecars still compare
   byte-exact. Export-synthesized stubs stamp the legacy file mtime as a
-  best-effort instant (`QueueExportSidecar`) — real files' sidecars are
-  copied byte-exact.
+  best-effort instant (`QueueExportSidecar`) and song stubs carry the
+  canonical `resources` list. A real song sidecar missing or carrying a
+  stale list is enriched inside the ZIP only — the verified on-disk chart
+  (not the sidecar's claims) supplies the list, date/properties/
+  fingerprint are preserved, byte growth counts against the expanded cap,
+  an over-bound rewrite refuses the export, and the local file is never
+  touched; ambiguous song ids and malformed sidecars copy byte-exact.
 - Unknown, malformed or **newer** format versions are rejected
   (`InvalidDataException`), never reinterpreted or silently downgraded.
   A future format bump must add an explicit migration function plus tests,
@@ -760,10 +840,18 @@ Layout under `src/ChordDesk.App/Native/` (pure MAUI controls, no Razor):
   (wrapping filter bar: search + "All artists"/"All tags" sentinel pickers
   via `LibrarySearch.Find`).
 - `Songs/SongEditorView` — full native editor as a `WorkspaceTaskView`
-  (typed metadata fields, legacy/custom ChordPro rows, raw body preserving
-  `UnknownHeader`, conflict → Reload/Save-copy, always-on autosave for
-  saved charts, dirty-guard on `CanCloseAsync`, MusicBrainz lookup →
-  `MetadataLookupView` task, preview → `ChartPreviewView` task). On Windows
+  (typed metadata fields; key/capo/tuning/sort/time fields stay
+  stored-only and ride through `with` untouched, with Capo/Transpose
+  read-only mirrors of the reader view; legacy/custom ChordPro rows, raw
+  body preserving `UnknownHeader`, conflict → Reload/Save-copy, always-on
+  autosave for saved charts, dirty-guard on `CanCloseAsync`, MusicBrainz
+  lookup → `MetadataLookupView` task, in-place `NativeSheetPreview`
+  column fed by live reader view settings + a Simplify checkbox bound to
+  the shared `SongReaderViewState.Simplify` flag — never a dirty edit, and
+  a Song-details Audio section with Original/Recorded slots: bounded
+  FilePicker MP3 reads validated then renamed to generated `audio-<id>`
+  leaves, pending payloads merged into both save paths' attachments
+  dictionaries, Remove clearing only the reference). On Windows
   the body's native `TextBox` claims Ctrl+V/Shift+Insert and offers a
   context flyout Paste for bitmap clipboards → relative `{image:
   src="image-<id>.png"}` directives with PNG bytes pending as save
@@ -791,21 +879,37 @@ Layout under `src/ChordDesk.App/Native/` (pure MAUI controls, no Razor):
   WebView's `Navigating` handler cancels — nothing else is allowed to
   navigate (only `about:`/`data:` for the local document).
 - `Sheets/NativeReaderView` — the reader surface both platforms host:
-  toolbar (back / setlist Prev-Next / page ◀▶ / Auto / Tools / Live),
-  collapsed tools — on Windows two compact rows under the toolbar (view:
-  pages/mode+awake/font+auto; chart: transpose/capo/naming/spelling/
-  actions) in one horizontal scroller, on Android one stacked group —
-  (page spread 1–3, paged/continuous mode, keep-awake, font, per-song auto
-  speed, transpose ±12 persisted, capo, chord naming, flat-spelling,
-  Edit/Print/Delete), section chips (`SectionNavigation` — reparented into
-  the Windows status bar, kept inside the reader on Android), status line,
+  toolbar (back / setlist Prev-Next / page ◀▶ / Auto / Tools / Live; on
+  Windows Edit/Print/Delete pin to the same row's right edge beside a
+  horizontally scrolling toolbar, hidden wholesale in Live), collapsed
+  tools — on Windows two compact rows under the toolbar (view:
+  pages/font+auto; chart: transpose/capo/naming/spelling+simplify) in
+  one horizontal scroller, on Android one stacked group with
+  transpose/capo as side-by-side stepper columns and the action row
+  last — (Pages 0–3 where 0 = continuous scrolling, font, per-song auto
+  speed, transpose ±12 persisted, capo fret — both center values
+  tap-to-reset, chord naming, flat-spelling, **Simplify** —
+  `ChordTransposer.Simplify` collapses a token to its bare root before
+  transpose/naming via `PrintHtmlBuilder`'s `simplify` flag, TAB literals
+  untouched, per-song on `SongReaderViewState.Simplify` and shared with
+  the editor preview), an Audio group with one play button per referenced
+  slot — `OpenSongAudioAsync` → atomic copy into
+  `FileSystem.CacheDirectory/audio/` under the immutable leaf →
+  `Launcher` `OpenFileRequest` to the device's own MP3 player, failures
+  as a short group note — section chips (`SectionNavigation` — reparented
+  into the Windows status bar, kept inside the reader on Android),
+  status line,
   and a chord popup: dimmed backdrop + centered opaque card showing **one
   voicing at a time** as a `FretboardDrawable` diagram with Prev/Next and
   count; backdrop/Back/tab-switch dismiss it (the overlay lives in an
-  `overlayHost` Grid above the reader, no row spans). Live mode hides
-  chrome (`LiveChanged` lets the Windows host collapse ribbon/sidebar).
-  Host drives `SetActive` and `ReloadIfChangedAsync` (revision compare)
-  across lifecycle.
+  `overlayHost` Grid above the reader, no row spans). Live mode hides the
+  whole toolbar row (`LiveChanged` lets the Windows host collapse
+  ribbon/sidebar). An active reader always holds `KeepScreenOn` and
+  releases it on `SetActive(false)` — `SongReaderViewState.KeepAwake`
+  stays in the blob only for legacy compatibility. `SetActive(true)`
+  re-reads the shared Simplify flag and rebuilds only on change; the
+  host also drives `ReloadIfChangedAsync` (revision compare) across
+  lifecycle.
 - `Sheets/SongPreviewPage` — Android pushable reader page: spinner/missing/
   error states, error label above the chart, setlist traversal by
   occurrence index (repeats kept), revision re-check on `OnAppearing`,

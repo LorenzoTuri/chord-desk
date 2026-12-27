@@ -19,10 +19,11 @@ public interface ILibraryRepository
     /// Save a song. When <paramref name="expected"/> is supplied, the current
     /// file must still match its revision and identity; when it is null a new
     /// file is created and an existing file is never clobbered.
-    /// <paramref name="attachments"/> carries pending PNG image payloads by
-    /// leaf file name — only entries actually referenced by the document body
-    /// are written (create-only, never overwriting an existing PNG) before
-    /// the chart itself.
+    /// <paramref name="attachments"/> carries pending file payloads by leaf
+    /// file name — PNG images the document body references and MP3 audio the
+    /// metadata references are written (create-only; an occupied PNG is
+    /// skipped, an occupied MP3 must match byte-for-byte or the save fails)
+    /// before the chart itself.
     /// <paramref name="initialMetadata"/> is a validated song sidecar to
     /// create beside a NEW chart (create-only, same id) — rejected for any
     /// update and never written to an existing sidecar.
@@ -35,6 +36,17 @@ public interface ILibraryRepository
         SyncItemMetadata? initialMetadata = null);
 
     Task DeleteSongAsync(SongSnapshot expected, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Opens a read-only stream for an audio attachment the song's CURRENT
+    /// saved metadata references (<c>audio-*.mp3</c> beside the chart) —
+    /// used for playback without loading bytes into the snapshot. Returns
+    /// null when the song/file is missing, the name is unsafe or not
+    /// referenced, or the file cannot be opened. Default: no audio —
+    /// implementations without attachments stay compatible.
+    /// </summary>
+    Task<Stream?> OpenSongAudioAsync(Guid songId, string fileName, CancellationToken cancellationToken = default) =>
+        Task.FromResult<Stream?>(null);
 
     /// <summary>
     /// Persists a setlist. A null <see cref="Setlist.Revision"/> is

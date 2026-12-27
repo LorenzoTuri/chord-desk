@@ -25,6 +25,8 @@ internal sealed class NativeLibraryPage : ContentPage
         Title = "Library";
         SafeAreaEdges = SafeAreaEdges.Container;
         _browser.SongOpened += OpenSong;
+        _browser.SongEditRequested += id => _ = EditSongAsync(id);
+        _browser.SongDeleteRequested += id => _ = DeleteSongAsync(id);
 
         var newChart = new Button { Text = "New chart", MinimumHeightRequest = 48, Margin = new Thickness(12, 2) };
         newChart.Clicked += async (_, _) => await Navigation.PushModalAsync(new SongEditorView(_f,
@@ -75,5 +77,48 @@ internal sealed class NativeLibraryPage : ContentPage
     {
         var title = _f.Session.Snapshot.Songs.FirstOrDefault(s => s.Id == songId)?.Title ?? "Song";
         _ = NativeNavigation.PushAsync(this, new SongPreviewPage(_f, songId, title));
+    }
+
+    /// <summary>Row icon — load the live document before editing so the
+    /// editor's concurrency token is the on-disk state, not the snapshot.</summary>
+    private async Task EditSongAsync(Guid songId)
+    {
+        try
+        {
+            var snapshot = await _f.Session.OpenSongAsync(songId);
+            if (snapshot is null)
+            {
+                _status.Text = "That song is no longer in the library.";
+                return;
+            }
+            await Navigation.PushModalAsync(
+                new SongEditorView(_f, snapshot.Document, snapshot).CreatePage());
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"Open failed: {ex.Message}";
+        }
+    }
+
+    private async Task DeleteSongAsync(Guid songId)
+    {
+        try
+        {
+            var snapshot = await _f.Session.OpenSongAsync(songId);
+            if (snapshot is null)
+            {
+                _status.Text = "That song is no longer in the library.";
+                return;
+            }
+            var title = snapshot.Document.Metadata.Title;
+            if (!await DisplayAlertAsync("Delete song?",
+                $"Delete “{title}”? The file moves to Trash.", "Delete", "Cancel"))
+                return;
+            await _f.Session.DeleteSongAsync(snapshot);
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"Delete failed: {ex.Message}";
+        }
     }
 }

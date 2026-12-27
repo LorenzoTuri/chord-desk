@@ -1,3 +1,4 @@
+using ChordDesk.Core.Songs;
 using ChordDesk.Core.Sync;
 
 namespace ChordDesk.Storage.FileSystem;
@@ -15,8 +16,14 @@ internal static class LibraryFileLayout
     public const string SetlistPattern = "*" + SetlistExtension;
     public const string ImagePattern = "*" + ImageExtension;
     public const string MetadataPattern = "*" + SyncItemMetadataCodec.FileSuffix;
+    public const string DeletionPattern = "*" + SongDeletionCodec.FileSuffix;
+    public const string AudioPattern = "*" + SongAudioReference.Extension;
 
     /// <summary>Name-shape detection only — codec/identity checks decide validity.</summary>
     public static bool IsMetadataName(string name) =>
         name.EndsWith(SyncItemMetadataCodec.FileSuffix, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Name-shape detection only — codec/identity checks decide validity.</summary>
+    public static bool IsDeletionName(string name) =>
+        name.EndsWith(SongDeletionCodec.FileSuffix, StringComparison.OrdinalIgnoreCase);
 }

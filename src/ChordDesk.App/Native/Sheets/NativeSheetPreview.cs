@@ -19,7 +19,19 @@ public static class NativeSheetPreview
     /// from the CURRENT snapshot in the current theme — the theme path and
     /// callers that own a live document share it.
     /// </summary>
-    public static WebView Create(Func<SongSnapshot> snapshot, out Action refresh)
+    public static WebView Create(Func<SongSnapshot> snapshot, out Action refresh) =>
+        Create(snapshot, out refresh, viewSettings: null);
+
+    /// <summary>
+    /// Same as <see cref="Create(Func{SongSnapshot}, out Action)"/>, but
+    /// <paramref name="viewSettings"/> is consulted on every render so the
+    /// preview mirrors the reader's transpose/capo/naming/simplify state
+    /// instead of raw print output. The snapshot must embed reader settings
+    /// (useReaderSettings) for transpose/capo to take effect — simplify is
+    /// applied directly here.
+    /// </summary>
+    public static WebView Create(Func<SongSnapshot> snapshot, out Action refresh,
+        Func<(int Transpose, int? Capo, bool PreferFlats, bool Simplify)>? viewSettings)
     {
         var web = new WebView();
         bool? lastDark = null;
@@ -58,10 +70,16 @@ public static class NativeSheetPreview
 
         static bool IsDark() => Application.Current?.RequestedTheme == AppTheme.Dark;
 
-        HtmlWebViewSource PreviewSource(bool dark) => new()
+        HtmlWebViewSource PreviewSource(bool dark)
         {
-            Html = PrintHtmlBuilder.Build(
-                new PrintRequest(snapshot(), 0, null, false, null), false, darkPreview: dark),
-        };
+            var (transpose, capo, preferFlats, simplify) =
+                viewSettings?.Invoke() ?? (0, null, false, false);
+            return new HtmlWebViewSource
+            {
+                Html = PrintHtmlBuilder.Build(
+                    new PrintRequest(snapshot(), transpose, capo, preferFlats, null),
+                    useReaderSettings: viewSettings is not null, darkPreview: dark, simplify: simplify),
+            };
+        }
     }
 }

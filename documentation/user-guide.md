@@ -79,11 +79,13 @@ subject to Google's permission review.)
 ## Editing charts
 
 **New chart** creates a blank chart; **Edit** on a chart opens the same
-editor. Title and the chart body sit up top; every other field — playing
-metadata (key, capo, tuning, tempo, duration), album, year, tags, source
-URL, subtitle, sort keys, notes, copyright, credits/composers/lyricists/
-arrangers and your own name/value pairs — lives under **Song details**,
-collapsed by default. **Find recording info…** (under More actions) asks
+editor. Title and the chart body sit up top; every other field — album,
+year, tempo, duration, tags, source URL, subtitle, notes, copyright,
+credits/composers/lyricists/arrangers and your own name/value pairs —
+lives under **Song details**, collapsed by default. Capo and transpose
+are reader display settings, shown there read-only; stored key, tuning,
+time signature and sort fields are preserved untouched. **Find
+recording info…** (under More actions) asks
 MusicBrainz for matching recordings — only title and artist are sent —
 and lets you tick which suggested fields to apply. Duration accepts
 `m:ss` or plain seconds. The body is plain text with `[Chord]` markers —
@@ -97,6 +99,9 @@ lines selected and they're wrapped in `{start_of_…}`/`{end_of_…}`,
 otherwise an empty block lands at the caret. **Preview** toggles a
 rendered, read-only view in place — beside the source on wide windows,
 taking its spot on narrow ones; the source is the only editable text.
+It mirrors the reader's transpose/capo/spelling view, and the
+**Simplify** checkbox above it is the same saved flag the reader's
+Tools toggle sets.
 **More actions** holds the extras — the same preview toggle, Find
 recording info…, and Reload from disk for saved charts. Saving writes a
 `.cho` file into `Data/Songs/`. Unsaved changes are protected by a
@@ -119,10 +124,10 @@ volta alignment and margin geometry aren't reformatted — the source text
 is preserved instead.
 
 The header form also carries **Subtitle** (a second line under the
-artist), **Time signature** (shown as `time 6/8` in the reader's meta
-line), **Sort title** / **Sort artist** (stored and editable — the
-library doesn't reorder by them yet), and single-line **Notes** /
-**Copyright** fields alongside the existing Additional-fields rows.
+artist) and single-line **Notes** / **Copyright** fields alongside the
+existing Additional-fields rows. Stored key, tuning, time signature and
+sort fields ride along in the file — the editor keeps whatever was
+there without offering fields for them.
 
 Charts can include small **PNG images** stored as plain files next to
 the chart in `Data/Songs/`: an `{image: src="riff.png"}` directive on
@@ -146,6 +151,24 @@ shows a short "[Image unavailable]" note instead; nothing is fetched.
 Charts saved by older builds with embedded
 `{image: src="data:image/png;base64,…"}` directives still render — they
 just aren't written for new images.
+
+A song can also carry up to two **MP3 audio files** — an **Original**
+take and a **Recorded** one — attached under **Song details → Audio**
+with **Choose MP3** (up to 25 MB each). They are stored as plain
+`audio-<id>.mp3` files beside the chart in `Data/Songs/` and travel
+with library archives and folder/Drive sync like everything else —
+offline, no streaming or downloads. In the reader, **Tools → Audio**
+shows a play button for each attached slot; playback opens the file in
+your device's own audio player (whatever the OS offers for MP3 — an
+installed player is required). **Remove** only drops the reference —
+the file itself stays in `Data/Songs/` so nothing is lost, and deleting
+a chart keeps its audio behind for local recovery. Pasting a chart as
+text or importing a `.cho` file can carry the references, but never the
+audio files themselves — audio only moves inside a full library
+archive or sync, and only when a live chart references it — if a
+referenced audio file's contents are damaged (no longer a usable MP3),
+an export refuses rather than writing a backup that couldn't be
+restored.
 
 If the file changed on disk since you opened it, saving asks whether to
 **reload** the newer file or **save as a new chart** — your edits are never
@@ -215,28 +238,34 @@ in front on the light sheet over the dark app.
   jump chips — on Windows they ride the bottom status bar beside the
   breadcrumb, on Android they sit above the chart. Tapping one scrolls
   straight to that section.
-- **Tools**: opens the optional controls — page count (1–3), Paged/
-  Continuous mode, **Awake** (keeps the screen on while the reader is
-  open), font size, transpose/capo, chord-name spelling, the ♭
-  flat-spelling toggle, plus Edit and Print. On Windows it sits as two slim
-  rows right under the action row — view controls (pages, mode, awake,
-  font, auto) on top and chart controls (transpose, capo, chord names,
-  Edit/Print/Delete) below, scrolling sideways together on narrow windows.
-- **Live**: reduces reader controls and hides the Windows workspace chrome.
+- **Tools**: opens the optional controls — **Pages** (0 = continuous
+  scrolling, 1–3 pages), font size, transpose/capo steppers, chord-name
+  spelling, the ♭ flat-spelling toggle and **Simplify** — while an open
+  reader always keeps the screen awake. Edit, Print and Delete sit at the
+  right of the action row on Windows; on Android they close the tools
+  panel as the last row. On Windows the tools sit as two slim rows right
+  under the action row — view controls on top and chart controls below,
+  scrolling sideways together on narrow windows.
+- **Live**: hides the whole toolbar row and the Windows workspace chrome.
   Use **Exit** to restore the regular layout.
 - **Transpose** (♭/♯) shifts the displayed chords and is remembered per
   song on this device — the file and its written key are never touched,
   and ChordDesk doesn't guess the resulting sounding key (the editor's
-  Key field records the original key). **Reset** returns to ±0.
+  Key field records the original key). Tap the shown number to return
+  to ±0.
 - **Capo** is different: it only *displays* the fret to clamp a capo at —
   "put the capo on this fret and play the written chord shapes". It does
   not transpose the chart: a C shape with capo 2 sounds D. Saved charts
-  show their stored capo; 0 displays as None.
+  show their stored capo; tap the number to clear an override back to the
+  chart's own capo.
 - **Chord names** can be shown *As written*, in English (C D E…) or
   Italian fixed-do (Do Re Mi…) — a display preference that applies
   everywhere and never rewrites files.
-- Your view setup — page spread, mode, font, naming, capo, flat spelling,
-  Awake and the open Tools strip — is remembered **per song** on this
+- **Simplify** collapses every chord to its bare root (Cmaj7 → C,
+  Am7/G → Am) — display only, before transpose and naming; printed
+  output always keeps the full chords.
+- Your view setup — page spread, font, naming, capo, flat spelling,
+  Simplify and the open Tools strip — is remembered **per song** on this
   device and restored next time you open that chart. The Settings page
   still holds the defaults used for charts you've never opened.
 - Auto-scroll timing (page delay or scroll speed) is adjustable per song
@@ -347,8 +376,31 @@ about once a minute and reports waiting items — the check is read-only;
 nothing is ever copied without your reviewed apply, and Google Drive is
 never checked automatically.
 
-This first version copies missing items in both directions. It does not
-overwrite differing versions of the same item or propagate deletions.
+This exchange copies missing items in both directions and syncs song
+deletions through tombstones. It does not overwrite differing versions of
+the same item.
+
+Deleting a chart records a permanent marker file beside it —
+`Songs/<id>.deleted.json` — before the chart and its sidecar move to
+`Data/Trash/`. Attachments the deleted chart alone still referenced
+(images and recordings no other chart uses) move with it — chart, sidecar
+and companions land together in a `Data/Trash/<id>.<random>/` folder under
+their original names; a file any other chart still references stays put.
+Detaching an image or audio slot in the editor never moves the file.
+When another device still holds a copy whose recorded
+change date is at or before the deletion, the preview shows a removal and
+the reviewed apply moves that stale copy to *its* Trash the same way —
+never a permanent delete. A copy saved strictly *after* the deletion is treated
+as newer and restored to the missing side instead; the tombstone stays in
+place so every device keeps the deletion on record. A live copy whose
+change date can't be verified (an item imported without a stamped
+sidecar, or edited outside the app) is shown as a conflict and left alone
+on both sides. Deletions from before this feature existed have no marker
+to travel — the exchange won't infer them; delete the chart again on any
+device to record one. Markers are kept forever, so once a deletion is
+recorded, no older device or archive can resurrect the song. Setlist
+entries pointing at a deleted song are left as-is.
+
 Each save records a change date and content stamp in the item's
 `<id>.metadata.json` sidecar; when the same item differs on both sides,
 the preview's conflict note shows each copy's recorded date so you can
@@ -356,8 +408,9 @@ tell the copies apart. Those dates are never used to pick a winner —
 add-only means no last-write-wins. (Sidecars from older versions may not
 carry a date until the item is next saved.) If the folder changes after
 preview or a drive disconnects during apply,
-reconnect it and preview again before retrying. An interrupted copy may
-leave some additions already present, but it does not remove existing files.
+reconnect it and preview again before retrying. An interrupted apply may
+leave some changes already present, but it does not remove existing files
+outside reviewed Trash moves.
 
 ## Google Drive exchange
 
@@ -378,8 +431,10 @@ The upload is bound to the exact file revision the preview saw: if the
 remote file changed meanwhile, the apply refuses to overwrite it and asks
 you to preview again. An upload that fails after local additions reports
 that honestly — the local items stay added; preview again instead of
-retrying blindly. Nothing on Drive is ever deleted, trashed, or replaced
-outside the reviewed ZIP, and writes are never retried silently.
+retrying blindly. Reviewed deletions travel the same way: the merged ZIP
+carries the `<id>.deleted.json` marker and the stale chart stays out —
+nothing on Drive is ever deleted, trashed, or replaced outside the
+reviewed ZIP, and writes are never retried silently.
 
 Under the current `drive.file` grant the app can only see ZIPs it
 created itself (on this or another device under the same app
@@ -397,8 +452,12 @@ Charts are plain UTF-8 `.cho` (ChordPro-style) files under `Data/Songs/`;
 setlists are `{id}.json` under `Data/Setlists/`; `library.json` carries
 the format version; `Data.lock` is a live-instance lock beside the folder.
 Every save also writes a `<id>.metadata.json` sidecar recording when the
-content last changed plus a `sha256:` stamp of it — saving identical
-content keeps the original date. Deleted charts go to `Data/Trash/`
-together with their sidecar. All of it stays inspectable and
+content last changed, a `sha256:` stamp of it, and — for songs — the
+flat names of the attachments the chart references (so a sync partner
+recognizes companion files before fetching them; the list is rewritten
+from the chart on every save). Deleting a chart first records a
+permanent `Songs/<id>.deleted.json` tombstone, then moves the chart,
+its sidecar and its exclusive attachments to `Data/Trash/` — shared
+files stay, and the marker stays so sync never resurrects it. All of it stays inspectable and
 editable outside the app — external changes are picked up by the watcher
 and surfaced as notices rather than silent overwrites.

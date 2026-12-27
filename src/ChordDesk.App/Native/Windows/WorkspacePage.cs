@@ -29,7 +29,7 @@ namespace ChordDesk.App.Native.Windows;
 /// </summary>
 internal sealed class WorkspacePage : ContentPage
 {
-    private enum HomeLocation { Library, Setlist, Import, Tools, Sync, Settings }
+    private enum HomeLocation { Library, Setlists, Setlist, Import, Tools, Sync, Settings }
     private static readonly object HomeKey = new();
     private static readonly Color ChromeColor = Color.FromArgb(AppPalette.WindowChromeLight);
     private static readonly Color ChromeColorDark = Color.FromArgb(AppPalette.WindowChromeDark);
@@ -108,7 +108,7 @@ internal sealed class WorkspacePage : ContentPage
     private Guid? _homeSetlistId;
     private bool _isVisible;
     private bool _live;
-    private bool _sidebarOpen = true;
+    private bool _sidebarExpanded = true;
     private WorkspaceTaskHost? _taskHost;
 
     public WorkspacePage(NativeWorkspaceFeatures features)
@@ -184,11 +184,14 @@ internal sealed class WorkspacePage : ContentPage
         _chrome.RefreshRequested += () => _ = _session.RefreshAsync();
         _chrome.ToggleSidebarRequested += ToggleSidebar;
         _chrome.LibrarySelected += () => SelectHome(HomeLocation.Library, null);
+        _chrome.SetlistsOverviewSelected += () => SelectHome(HomeLocation.Setlists, null);
         _chrome.SetlistSelected += id => SelectHome(HomeLocation.Setlist, id);
         _chrome.TabSelectRequested += OnChromeTabSelected;
         _chrome.TabCloseRequested += OnChromeTabClosed;
 
         _browser.SongOpened += id => OpenSong(id);
+        _browser.SongEditRequested += id => _ = EditLibrarySongAsync(id);
+        _browser.SongDeleteRequested += id => _ = DeleteLibrarySongAsync(id);
 
         PopulateNav();
         SyncTabs();
@@ -197,10 +200,11 @@ internal sealed class WorkspacePage : ContentPage
 
     /// <summary>Sidebar toggle — the hamburger lives in the WinUI top bar
     /// (the NavigationView's own pane button is hidden; a MAUI TitleBar
-    /// assignment crashes unpackaged with WinRT 0x80070057).</summary>
+    /// assignment crashes unpackaged with WinRT 0x80070057). Collapsing
+    /// shrinks to the 48-wide icon rail instead of hiding outright.</summary>
     internal void ToggleSidebar()
     {
-        _sidebarOpen = !_sidebarOpen;
+        _sidebarExpanded = !_sidebarExpanded;
         ApplyChromeLayout();
     }
 
@@ -235,7 +239,7 @@ internal sealed class WorkspacePage : ContentPage
     /// re-selected instead. New drafts carry fresh ids and never collide.
     /// </summary>
     private void OpenEditorTask(ChordDesk.Core.Import.ImportDraft? draft, SongSnapshot? expected,
-        IReadOnlyList<string>? warnings, object origin)
+        IReadOnlyList<string>? warnings, object origin, Action? onSaved = null)
     {
         var document = draft?.Document ?? expected?.Document
             ?? new SongDocument(Guid.NewGuid(), new SongMetadata(), string.Empty, Array.Empty<string>());
@@ -246,8 +250,10 @@ internal sealed class WorkspacePage : ContentPage
             SelectTab(existing);
             return;
         }
-        OpenTask(new SongEditorView(_f, document, expected, warnings, TaskHost,
-            draft?.SongMetadataSidecar), origin);
+        var editor = new SongEditorView(_f, document, expected, warnings, TaskHost,
+            draft?.SongMetadataSidecar);
+        editor.FirstSaved += onSaved; // no-op when null — import clears its inputs on first commit
+        OpenTask(editor, origin);
     }
 
     private Task CloseTaskByViewAsync(WorkspaceTaskView view)
@@ -333,6 +339,7 @@ internal sealed class WorkspacePage : ContentPage
         switch (_home)
         {
             case HomeLocation.Library: _chrome.SelectNav("library"); break;
+            case HomeLocation.Setlists: _chrome.SelectNav("setlists"); break;
             case HomeLocation.Import: _chrome.SelectNav("import"); break;
             case HomeLocation.Tools: _chrome.SelectNav("tools"); break;
             case HomeLocation.Sync: _chrome.SelectNav("sync"); break;
@@ -353,6 +360,10 @@ internal sealed class WorkspacePage : ContentPage
                 _content.Children.Add(_browser);
                 _crumb.Text = "Library";
                 break;
+            case HomeLocation.Setlists:
+                _content.Children.Add(SetlistsOverviewView());
+                _crumb.Text = "Setlists";
+                break;
             case HomeLocation.Setlist:
                 var setlist = _homeSetlistId is { } id
                     ? _session.Snapshot.Setlists.FirstOrDefault(s => s.Id == id)
@@ -363,7 +374,8 @@ internal sealed class WorkspacePage : ContentPage
                 _crumb.Text = setlist is null ? "Setlists" : $"Setlists  ›  {setlist.Name}";
                 break;
             case HomeLocation.Import:
-                _importView ??= new NativeImportView(_f, OpenDraftEditorAsync, this);
+                _importView ??= new NativeImportView(_f,
+                    (draft, saved) => OpenDraftEditorAsync(draft, saved), this);
                 _content.Children.Add(_importView);
                 _crumb.Text = "Import";
                 break;
@@ -385,13 +397,72 @@ internal sealed class WorkspacePage : ContentPage
         }
     }
 
+    /// <summary>The "Setlists" parent destination — every setlist as a row
+    /// that opens on tap, with Edit/Delete icon actions beside it.</summary>
+    private View SetlistsOverviewView()
+    {
+        var list = new VerticalStackLayout { Spacing = 0 };
+        if (_session.Snapshot.Setlists.Count == 0)
+            list.Children.Add(MissingLabel("No setlists yet."));
+        foreach (var setlist in _session.Snapshot.Setlists)
+        {
+            var captured = setlist;
+            var edit = NativeActionButtons.IconOnly(NativeActionButtons.Edit(), $"Edit {setlist.Name}");
+            edit.Clicked += (_, _) => OpenSetlistEditorTask(captured, HomeKey);
+            var delete = NativeActionButtons.IconOnly(NativeActionButtons.Delete(), $"Delete {setlist.Name}");
+            delete.Clicked += async (_, _) => await DeleteSetlistAsync(captured);
+            var row = new NativeListRow(new HorizontalStackLayout
+            {
+                Spacing = 2,
+                VerticalOptions = LayoutOptions.Center,
+                Children = { edit, delete },
+            })
+            {
+                Title = setlist.Name,
+                Subtitle = $"{setlist.Entries.Count} song(s)",
+            };
+            SemanticProperties.SetDescription(row, $"Open {setlist.Name}");
+            var tap = new TapGestureRecognizer();
+            tap.Tapped += (_, _) => SelectHome(HomeLocation.Setlist, captured.Id);
+            row.GestureRecognizers.Add(tap);
+            list.Children.Add(row);
+        }
+        return new ScrollView { Content = list };
+    }
+
+    private async Task DeleteSetlistAsync(Setlist setlist)
+    {
+        if (!await DisplayAlertAsync("Delete setlist?",
+            $"Delete “{setlist.Name}”? The file moves to Trash.", "Delete", "Cancel"))
+            return;
+        try
+        {
+            await _session.DeleteSetlistAsync(setlist);
+            if (_home == HomeLocation.Setlist && _homeSetlistId == setlist.Id)
+                SelectHome(HomeLocation.Setlists, null); // the deleted setlist's pane is gone
+        }
+        catch (Exception ex)
+        {
+            await DisplayAlertAsync("Delete failed", ex.Message, "OK");
+        }
+    }
+
     private View SetlistEntriesView(Setlist setlist)
     {
         var byId = _session.Snapshot.Songs.ToDictionary(s => s.Id);
         var list = new VerticalStackLayout { Spacing = 0 };
 
-        var edit = new Button { Text = "Edit setlist", MinimumHeightRequest = 48, Margin = new Thickness(8, 10, 0, 0), VerticalOptions = LayoutOptions.Start };
+        var edit = NativeActionButtons.IconOnly(NativeActionButtons.Edit(), "Edit setlist");
         edit.Clicked += (_, _) => OpenSetlistEditorTask(setlist, HomeKey);
+        var delete = NativeActionButtons.IconOnly(NativeActionButtons.Delete(), "Delete setlist");
+        delete.Clicked += async (_, _) => await DeleteSetlistAsync(setlist);
+        var actions = new HorizontalStackLayout
+        {
+            Spacing = 2,
+            Margin = new Thickness(8, 8, 0, 0),
+            VerticalOptions = LayoutOptions.Start,
+            Children = { edit, delete },
+        };
         var head = new Grid
         {
             Padding = new Thickness(14, 6),
@@ -402,7 +473,7 @@ internal sealed class WorkspacePage : ContentPage
             },
         };
         head.Add(new Label { Text = setlist.Name, FontSize = 18, FontAttributes = FontAttributes.Bold, Margin = new Thickness(0, 10, 0, 4), VerticalOptions = LayoutOptions.Center }, 0, 0);
-        head.Add(edit, 1, 0);
+        head.Add(actions, 1, 0);
         list.Children.Add(head);
         if (setlist.Entries.Count == 0)
             list.Children.Add(MissingLabel("This setlist is empty."));
@@ -501,7 +572,7 @@ internal sealed class WorkspacePage : ContentPage
         // Tools or Settings view is never swapped out
         if (_selectedTab is SongTab tab)
             _ = RefreshSelectedTabAsync(tab);
-        if (_selectedTab == HomeKey && _home is HomeLocation.Library or HomeLocation.Setlist)
+        if (_selectedTab == HomeKey && _home is HomeLocation.Library or HomeLocation.Setlists or HomeLocation.Setlist)
             ShowHomeContent();
     }
 
@@ -686,27 +757,31 @@ internal sealed class WorkspacePage : ContentPage
         ApplyChromeLayout();
     }
 
-    /// <summary>Deterministic chrome geometry — nav column is a fixed 240 or
-    /// gone entirely; nothing is driven by pane events.</summary>
+    /// <summary>Deterministic chrome geometry — the nav column is 240 wide,
+    /// a 48-wide compact rail, or gone only in live mode; nothing is driven
+    /// by pane events.</summary>
     private void ApplyChromeLayout()
     {
-        var nav = !_live && _sidebarOpen;
+        var nav = !_live;
+        var pane = _sidebarExpanded ? WindowsExplorerChrome.PaneWidth : WindowsExplorerChrome.CompactPaneWidth;
         _tabsRow.Height = new GridLength(_live ? 0 : WindowsExplorerChrome.TopBarHeight);
         _tabSepRow.Height = _crumbSepRow.Height = new GridLength(_live ? 0 : 1);
         _crumbRow.Height = new GridLength(_live ? 0 : 24);
-        _navColumn.Width = new GridLength(nav ? WindowsExplorerChrome.PaneWidth : 0);
+        _navColumn.Width = new GridLength(nav ? pane : 0);
         _navSepColumn.Width = new GridLength(nav ? 1 : 0);
         _tabsHost.IsVisible = !_live;
         _navHost.IsVisible = nav;
+        _navHost.WidthRequest = nav ? pane : 0;
         _navSep.IsVisible = nav;
         _tabSep.IsVisible = _crumbSep.IsVisible = _crumb.IsVisible
             = _sectionHost.IsVisible = !_live;
+        _chrome.SetSidebarExpanded(_sidebarExpanded);
     }
 
     // ---- task opens ----
 
-    private void OpenDraftEditorAsync(ChordDesk.Core.Import.ImportDraft? draft) =>
-        OpenEditorTask(draft, expected: null, draft?.Warnings, HomeKey);
+    private void OpenDraftEditorAsync(ChordDesk.Core.Import.ImportDraft? draft, Action? onSaved = null) =>
+        OpenEditorTask(draft, expected: null, draft?.Warnings, HomeKey, onSaved);
 
     /// <summary>Setlist editors dedup by id for the same reason chart
     /// editors do — two drafts of one setlist would overwrite each other.</summary>
@@ -723,6 +798,53 @@ internal sealed class WorkspacePage : ContentPage
             }
         }
         OpenTask(new SetlistEditorView(_f, setlist, TaskHost), origin);
+    }
+
+    /// <summary>Library-row edit — loads the live document so the editor's
+    /// concurrency token is the on-disk state, not the list snapshot.</summary>
+    private async Task EditLibrarySongAsync(Guid songId)
+    {
+        try
+        {
+            var snapshot = await _session.OpenSongAsync(songId);
+            if (snapshot is null)
+                return;
+            OpenEditorTask(null, snapshot, null, HomeKey);
+        }
+        catch (Exception ex)
+        {
+            await DisplayAlertAsync("Open failed", ex.Message, "OK");
+        }
+    }
+
+    private async Task DeleteLibrarySongAsync(Guid songId)
+    {
+        SongSnapshot? snapshot;
+        try
+        {
+            snapshot = await _session.OpenSongAsync(songId);
+        }
+        catch (Exception ex)
+        {
+            await DisplayAlertAsync("Delete failed", ex.Message, "OK");
+            return;
+        }
+        if (snapshot is null)
+            return;
+        var title = snapshot.Document.Metadata.Title;
+        if (!await DisplayAlertAsync("Delete song?",
+            $"Delete “{title}”? The file moves to Trash.", "Delete", "Cancel"))
+            return;
+        try
+        {
+            await _session.DeleteSongAsync(snapshot);
+            if (_songTabs.FirstOrDefault(t => t.SongId == songId) is { } open)
+                CloseSongTab(open);
+        }
+        catch (Exception ex)
+        {
+            await DisplayAlertAsync("Delete failed", ex.Message, "OK");
+        }
     }
 
     private async Task DeleteSongAsync(SongTab tab)

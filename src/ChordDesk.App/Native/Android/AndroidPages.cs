@@ -10,7 +10,7 @@ namespace ChordDesk.App.Native.Android;
 /// persistent right pane without navigation.</summary>
 internal sealed class NativeImportPage : ContentPage
 {
-    public NativeImportPage(NativeWorkspaceFeatures features, Action<Core.Import.ImportDraft> openDraft)
+    public NativeImportPage(NativeWorkspaceFeatures features, Action<Core.Import.ImportDraft, Action> openDraft)
     {
         Title = "Import";
         SafeAreaEdges = SafeAreaEdges.Container;

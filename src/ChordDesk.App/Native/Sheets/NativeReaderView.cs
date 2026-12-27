@@ -36,12 +36,14 @@ internal sealed class NativeReaderView : ContentView
     private readonly Button _autoButton = new() { Text = "Auto" };
     private readonly Button _liveButton = new() { Text = "Live" };
     private readonly HorizontalStackLayout _toolbar = new() { Spacing = 6, Padding = new Thickness(8, 4) };
+    private readonly View _toolbarChrome; // the whole top row — hidden in Live
     private readonly HorizontalStackLayout _liveBar = new() { Spacing = 6, Padding = new Thickness(8, 4), IsVisible = false };
     private readonly ScrollView _toolsScroll;
     private readonly Layout _tools;
+    private Label? _audioNote;
+    private bool _openingAudio;
 #if WINDOWS
-    private readonly HorizontalStackLayout _toolsViewRow = new() { Spacing = 10 };
-    private readonly HorizontalStackLayout _toolsChartRow = new() { Spacing = 10 };
+    private readonly HorizontalStackLayout _toolsRow = new() { Spacing = 8 };
 #endif
     private readonly HorizontalStackLayout _sectionsRow = new() { Spacing = 4, Padding = new Thickness(8, 0) };
     private readonly ScrollView _sectionsScroll;
@@ -79,7 +81,7 @@ internal sealed class NativeReaderView : ContentView
     private bool _live;
     private bool _toolsOpen;
     private bool _autoRunning;
-    private bool _keepAwake;
+    private bool _simplify;
     private bool _screenOnApplied;
     private int _preferredPages = ReaderSettings.DefaultPages;
     private double _fontScale = ReaderSettings.DefaultFontScale;
@@ -143,14 +145,13 @@ internal sealed class NativeReaderView : ContentView
         _toolbar.Children.Add(_liveButton);
 
 #if WINDOWS
-        // desktop: two compact rows directly under the toolbar (view
-        // controls above, chart controls below) — one horizontal scroller
-        // carries both at narrow width; mobile keeps stacked groups
+        // desktop: one compact row under the toolbar, scrolled
+        // horizontally at narrow width; mobile keeps stacked groups
         _tools = new VerticalStackLayout
         {
             Spacing = 2,
             Padding = new Thickness(8, 2),
-            Children = { _toolsViewRow, _toolsChartRow },
+            Children = { _toolsRow },
         };
 #else
         _tools = new VerticalStackLayout { Spacing = 8, Padding = new Thickness(8, 4) };
@@ -164,7 +165,7 @@ internal sealed class NativeReaderView : ContentView
             IsVisible = false,
 #if WINDOWS
             Orientation = ScrollOrientation.Horizontal,
-            MaximumHeightRequest = 96, // two compact rows
+            MaximumHeightRequest = 54, // one compact row + scrollbar room
 #else
             MaximumHeightRequest = 280,
 #endif
@@ -203,7 +204,33 @@ internal sealed class NativeReaderView : ContentView
                 new RowDefinition(GridLength.Auto), // status
             },
         };
-        grid.Add(_toolbar, 0, 0);
+#if WINDOWS
+        // top row: toolbar left (scrolls when clipped), actions right
+        var edit = NativeActionButtons.Edit();
+        edit.Clicked += (_, _) => EditRequested?.Invoke();
+        var print = NativeActionButtons.Print();
+        print.Clicked += (_, _) => PrintRequested?.Invoke();
+        var del = NativeActionButtons.Delete();
+        del.Clicked += (_, _) => DeleteRequested?.Invoke();
+        var actions = new HorizontalStackLayout { Spacing = 6, Padding = new Thickness(8, 4) };
+        actions.Children.Add(edit);
+        actions.Children.Add(print);
+        actions.Children.Add(del);
+        var topRow = new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition(GridLength.Star),
+                new ColumnDefinition(GridLength.Auto),
+            },
+        };
+        topRow.Add(new ScrollView { Orientation = ScrollOrientation.Horizontal, Content = _toolbar }, 0, 0);
+        topRow.Add(actions, 1, 0);
+        _toolbarChrome = topRow;
+#else
+        _toolbarChrome = _toolbar;
+#endif
+        grid.Add(_toolbarChrome, 0, 0);
         grid.Add(_toolsScroll, 0, 1);
 #if !WINDOWS
         grid.Add(_sectionsScroll, 0, 2); // Windows: the workspace hosts the strip
@@ -256,7 +283,7 @@ internal sealed class NativeReaderView : ContentView
             _continuous = view.Continuous;
             _capoOverride = view.CapoOverride;
             _preferFlats = view.PreferFlats;
-            _keepAwake = view.KeepAwake;
+            _simplify = view.Simplify;
             _toolsOpen = view.ToolsOpen;
             if (_toolsOpen)
                 BuildTools();
@@ -300,18 +327,31 @@ internal sealed class NativeReaderView : ContentView
         }
     }
 
-    /// <summary>Pause auto-scroll and release keep-awake while offscreen;
-    /// re-activation only restores the saved keep-awake flag — auto-scroll
-    /// and Live are never restarted from a navigation. KeepScreenOn is only
+    /// <summary>Pause auto-scroll and release the screen while offscreen;
+    /// an active reader always keeps the display awake — auto-scroll and
+    /// Live are never restarted from a navigation. KeepScreenOn is only
     /// cleared when this reader set it, so pausing a background reader can't
-    /// steal the foreground one's keep-awake.</summary>
+    /// steal the foreground one's keep-awake. Simplify is shared with the
+    /// editor preview, so activation re-reads it and rebuilds only on a
+    /// real change.</summary>
     public async Task SetActive(bool active)
     {
         if (active)
         {
-            DeviceDisplay.Current.KeepScreenOn = _keepAwake;
-            _screenOnApplied = _keepAwake;
+            DeviceDisplay.Current.KeepScreenOn = true;
+            _screenOnApplied = true;
             ApplyReaderTheme(); // may have missed a switch while inactive
+            if (_song is not null)
+            {
+                var view = _f.Preferences.GetSongView(_song.Document.Id);
+                if (view.Simplify != _simplify)
+                {
+                    _simplify = view.Simplify;
+                    if (_toolsOpen)
+                        BuildTools();
+                    _ = RebuildAsync(keepPosition: true);
+                }
+            }
             return;
         }
         _autoRunning = false;
@@ -331,9 +371,10 @@ internal sealed class NativeReaderView : ContentView
     {
         if (_song is null)
             return;
+        // KeepAwake is a legacy field — the reader always keeps the screen on
         _f.Preferences.SetSongView(_song.Document.Id, new SongReaderViewState(
             _preferredPages, _fontScale, _naming, _continuous,
-            _capoOverride, _preferFlats, _keepAwake, _toolsOpen));
+            _capoOverride, _preferFlats, KeepAwake: true, _toolsOpen, _simplify));
     }
 
     private string BuildHtml()
@@ -344,7 +385,7 @@ internal sealed class NativeReaderView : ContentView
             PrintHtmlBuilder.MetaLine(doc.Metadata, EffectiveCapo, _transpose),
             _transpose, _preferFlats, _naming,
             _fontScale, _preferredPages, _continuous,
-            dark: CurrentDark, subtitle: doc.Metadata.Subtitle);
+            dark: CurrentDark, subtitle: doc.Metadata.Subtitle, simplify: _simplify);
     }
 
     private static bool CurrentDark => Application.Current?.RequestedTheme == AppTheme.Dark;
@@ -499,7 +540,7 @@ internal sealed class NativeReaderView : ContentView
     private void SetLive(bool on)
     {
         _live = on;
-        _toolbar.IsVisible = !on;
+        _toolbarChrome.IsVisible = !on;
         _toolsScroll.IsVisible = !on && _toolsOpen;
         _sectionsScroll.IsVisible = !on && _sectionsRow.Children.Count > 0;
         _status.IsVisible = !on;
@@ -606,55 +647,45 @@ internal sealed class NativeReaderView : ContentView
     private void BuildTools()
     {
 #if WINDOWS
-        _toolsViewRow.Children.Clear();
-        _toolsChartRow.Children.Clear();
+        _toolsRow.Children.Clear();
 #else
         _tools.Children.Clear();
 #endif
-        var prefs = _f.Preferences;
 
-        // view row: pages / mode+awake / font+auto
+        // pages: 0 = continuous scrolling, 1..3 = pages per spread
         var pages = new HorizontalStackLayout { Spacing = 6 };
         pages.Children.Add(new Label { Text = "Pages", VerticalTextAlignment = TextAlignment.Center });
-        for (var n = ReaderSettings.MinPages; n <= ReaderSettings.MaxPages; n++)
+        var selected = _continuous ? 0 : _preferredPages;
+        for (var n = 0; n <= ReaderSettings.MaxPages; n++)
         {
             var count = n;
-            var b = new Button { Text = n.ToString(), FontAttributes = _preferredPages == n ? FontAttributes.Bold : FontAttributes.None };
+            var b = new Button { Text = n.ToString(), FontAttributes = selected == n ? FontAttributes.Bold : FontAttributes.None };
+            SemanticProperties.SetDescription(b, n == 0 ? "Continuous scrolling" : $"{n} pages");
+            ToolTipProperties.SetText(b, n == 0 ? "Continuous scrolling" : $"Show {n} pages");
             b.Clicked += (_, _) =>
             {
-                _preferredPages = count;
+                var wasContinuous = _continuous;
+                _continuous = count == 0;
+                if (!_continuous)
+                    _preferredPages = count;
                 SaveViewState();
-                _ = EvalAsync($"chordDesk.setPreferred({count})");
+                if (wasContinuous != _continuous)
+                    _ = RebuildAsync(keepPosition: true);
+                else if (!_continuous)
+                    _ = EvalAsync($"chordDesk.setPreferred({count})");
                 BuildTools();
             };
             pages.Children.Add(b);
         }
         AddToolGroup(pages);
 
-        // mode
-        var mode = new HorizontalStackLayout { Spacing = 6 };
-        mode.Children.Add(new Label { Text = "Mode", VerticalTextAlignment = TextAlignment.Center });
-        var modeBtn = new Button { Text = _continuous ? "Continuous" : "Paged" };
-        modeBtn.Clicked += (_, _) =>
-        {
-            _continuous = !_continuous;
-            SaveViewState();
-            _ = RebuildAsync(keepPosition: false);
-            BuildTools();
-        };
-        mode.Children.Add(modeBtn);
-        var awake = new Button { Text = _keepAwake ? "Awake ✓" : "Awake" };
-        awake.Clicked += (_, _) =>
-        {
-            _keepAwake = !_keepAwake;
-            DeviceDisplay.Current.KeepScreenOn = _keepAwake;
-            _screenOnApplied = _keepAwake;
-            SaveViewState();
-            BuildTools();
-        };
-        mode.Children.Add(new Label { Text = "Screen", VerticalTextAlignment = TextAlignment.Center });
-        mode.Children.Add(awake);
-        AddToolGroup(mode);
+#if !WINDOWS
+        // audio attachments play in the device's own player — only slots
+        // the chart actually references get a button; on Windows the group
+        // is appended last so it never precedes the basic controls
+        if (AudioGroup() is { } audioGroup)
+            AddToolGroup(audioGroup);
+#endif
 
         // font + auto speed
         var row = new HorizontalStackLayout { Spacing = 6 };
@@ -669,36 +700,50 @@ internal sealed class NativeReaderView : ContentView
         row.Children.Add(SpeedPicker());
         AddToolGroup(row);
 
-        // chart row: transpose / capo / naming / spelling / actions
+        // chart row: transpose / capo — side-by-side equal columns on
+        // Android, compact horizontal groups on Windows. The center value
+        // doubles as the reset; capo always shows the fret number (0, not
+        // "None").
+#if WINDOWS
         var tr = new HorizontalStackLayout { Spacing = 6 };
         var trLabel = new Label { Text = "Transpose", VerticalTextAlignment = TextAlignment.Center };
         SemanticProperties.SetHint(trLabel, TransposeHint);
         tr.Children.Add(trLabel);
-        var flat = new Button { Text = "♭" };
-        flat.Clicked += (_, _) => TransposeBy(-1);
-        var sharp = new Button { Text = "♯" };
-        sharp.Clicked += (_, _) => TransposeBy(1);
-        tr.Children.Add(flat);
-        tr.Children.Add(new Label { Text = FmtOffset(_transpose), VerticalTextAlignment = TextAlignment.Center });
-        tr.Children.Add(sharp);
-        if (_transpose != 0)
-        {
-            var reset = new Button { Text = "Reset" };
-            reset.Clicked += (_, _) => SetTranspose(0);
-            tr.Children.Add(reset);
-        }
-        AddToolGroup(tr, chartRow: true);
+        tr.Children.Add(StepperButton("♭", "Transpose down a semitone", () => TransposeBy(-1)));
+        tr.Children.Add(ValueButton(FmtOffset(_transpose), $"Transpose {FmtOffset(_transpose)}",
+            _transpose != 0 ? () => SetTranspose(0) : null));
+        tr.Children.Add(StepperButton("♯", "Transpose up a semitone", () => TransposeBy(1)));
+        AddToolGroup(tr);
 
         var cp = new HorizontalStackLayout { Spacing = 6 };
         cp.Children.Add(new Label { Text = "Capo", VerticalTextAlignment = TextAlignment.Center });
-        var cDown = new Button { Text = "−" };
-        cDown.Clicked += (_, _) => CapoBy(-1);
-        var cUp = new Button { Text = "+" };
-        cUp.Clicked += (_, _) => CapoBy(1);
-        cp.Children.Add(cDown);
-        cp.Children.Add(new Label { Text = EffectiveCapo > 0 ? EffectiveCapo.ToString() : "None", VerticalTextAlignment = TextAlignment.Center });
-        cp.Children.Add(cUp);
-        AddToolGroup(cp, chartRow: true);
+        cp.Children.Add(StepperButton("−", "Capo down", () => CapoBy(-1)));
+        cp.Children.Add(ValueButton(EffectiveCapo.ToString(), $"Capo fret {EffectiveCapo}",
+            _capoOverride is not null ? () => SetCapoOverride(null) : null));
+        cp.Children.Add(StepperButton("+", "Capo up", () => CapoBy(1)));
+        AddToolGroup(cp);
+#else
+        var pair = new Grid
+        {
+            ColumnSpacing = 8,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition(GridLength.Star),
+                new ColumnDefinition(GridLength.Star),
+            },
+        };
+        pair.Add(StepperColumn("Transpose", TransposeHint,
+            "♭", "Transpose down a semitone", () => TransposeBy(-1),
+            FmtOffset(_transpose), $"Transpose {FmtOffset(_transpose)}",
+            _transpose != 0 ? () => SetTranspose(0) : null,
+            "♯", "Transpose up a semitone", () => TransposeBy(1)), 0, 0);
+        pair.Add(StepperColumn("Capo", null,
+            "−", "Capo down", () => CapoBy(-1),
+            EffectiveCapo.ToString(), $"Capo fret {EffectiveCapo}",
+            _capoOverride is not null ? () => SetCapoOverride(null) : null,
+            "+", "Capo up", () => CapoBy(1)), 1, 0);
+        _tools.Children.Add(pair);
+#endif
 
         var nm = new HorizontalStackLayout { Spacing = 6 };
         nm.Children.Add(new Label { Text = "Chord names", VerticalTextAlignment = TextAlignment.Center });
@@ -733,20 +778,25 @@ internal sealed class NativeReaderView : ContentView
             BuildTools();
         };
         nm.Children.Add(spell);
-        AddToolGroup(nm, chartRow: true);
+        var simp = new Button { Text = _simplify ? "Simplify ✓" : "Simplify" };
+        SemanticProperties.SetDescription(simp, "Simplify chords to the bare root");
+        ToolTipProperties.SetText(simp, "Simplify chords to the bare root — the stored chart is untouched");
+        simp.Clicked += (_, _) =>
+        {
+            _simplify = !_simplify;
+            SaveViewState();
+            _ = RebuildAsync(keepPosition: true);
+            BuildTools();
+        };
+        nm.Children.Add(simp);
+        AddToolGroup(nm);
 
-        // actions
-        var actions = new HorizontalStackLayout { Spacing = 6 };
-        var edit = new Button { Text = "Edit" };
-        edit.Clicked += (_, _) => EditRequested?.Invoke();
-        var print = new Button { Text = "Print" };
-        print.Clicked += (_, _) => PrintRequested?.Invoke();
-        var del = NativeActionButtons.Delete();
-        del.Clicked += (_, _) => DeleteRequested?.Invoke();
-        actions.Children.Add(edit);
-        actions.Children.Add(print);
-        actions.Children.Add(del);
-        AddToolGroup(actions, chartRow: true);
+#if WINDOWS
+        // audio rides last on desktop — after Pages, Font/Auto, Transpose,
+        // Capo and the naming controls, never ahead of them
+        if (AudioGroup() is { } audioGroup)
+            AddToolGroup(audioGroup);
+#endif
 
 #if !WINDOWS
         // the long explanation stays inline in the stacked mobile layout;
@@ -756,17 +806,30 @@ internal sealed class NativeReaderView : ContentView
             Text = TransposeHint,
             FontSize = 11, Opacity = 0.65,
         });
+
+        // actions ride the last tools row on mobile; on Windows they are
+        // pinned to the right of the top toolbar row instead
+        var actions = new HorizontalStackLayout { Spacing = 6 };
+        var edit = NativeActionButtons.Edit();
+        edit.Clicked += (_, _) => EditRequested?.Invoke();
+        var print = NativeActionButtons.Print();
+        print.Clicked += (_, _) => PrintRequested?.Invoke();
+        var del = NativeActionButtons.Delete();
+        del.Clicked += (_, _) => DeleteRequested?.Invoke();
+        actions.Children.Add(edit);
+        actions.Children.Add(print);
+        actions.Children.Add(del);
+        _tools.Children.Add(actions);
 #endif
     }
 
-    /// <summary>Adds a tool group — on Windows view controls go to the top
-    /// row and chart controls (<paramref name="chartRow"/>) to the second;
-    /// each row is separated by thin strokes and both scroll as one strip.</summary>
-    private void AddToolGroup(View group, bool chartRow = false)
+    /// <summary>Adds a tool group — on Windows a thin themed divider
+    /// separates it from the previous group in the single scrolling row;
+    /// Android stacks groups without dividers.</summary>
+    private void AddToolGroup(View group)
     {
 #if WINDOWS
-        var row = chartRow ? _toolsChartRow : _toolsViewRow;
-        if (row.Children.Count > 0)
+        if (_toolsRow.Children.Count > 0)
         {
             var separator = new BoxView
             {
@@ -776,12 +839,113 @@ internal sealed class NativeReaderView : ContentView
             };
             separator.SetAppThemeColor(BoxView.ColorProperty,
                 Color.FromArgb(AppPalette.DividerLight), Color.FromArgb(AppPalette.DividerDark));
-            row.Children.Add(separator);
+            _toolsRow.Children.Add(separator);
         }
-        row.Children.Add(group);
+        _toolsRow.Children.Add(group);
 #else
         _tools.Children.Add(group);
 #endif
+    }
+
+    /// <summary>
+    /// The Audio tool group — one button per referenced slot, opening the
+    /// OS player. Null when the chart has no audio references.
+    /// </summary>
+    private View? AudioGroup()
+    {
+        var m = _song?.Document.Metadata;
+        if (m?.OriginalAudio is null && m?.RecordedAudio is null)
+            return null;
+        var box = new VerticalStackLayout { Spacing = 4 };
+        var row = new HorizontalStackLayout { Spacing = 6 };
+        row.Children.Add(new Label { Text = "Audio", VerticalTextAlignment = TextAlignment.Center });
+        if (m?.OriginalAudio is not null)
+            row.Children.Add(AudioButton("Play Original ▶", "Play original audio in the device player", original: true));
+        if (m?.RecordedAudio is not null)
+            row.Children.Add(AudioButton("Play Recorded ▶", "Play recorded audio in the device player", original: false));
+        box.Children.Add(row);
+        _audioNote = new Label { FontSize = 11, Opacity = 0.7, MaximumWidthRequest = 480 };
+        box.Children.Add(_audioNote);
+        return box;
+    }
+
+    private Button AudioButton(string text, string description, bool original)
+    {
+        var b = new Button { Text = text };
+        SemanticProperties.SetDescription(b, description);
+        ToolTipProperties.SetText(b, description);
+        b.Clicked += (_, _) => _ = PlayAudioAsync(original);
+        return b;
+    }
+
+    /// <summary>
+    /// Copies the referenced attachment into the app cache under its
+    /// immutable leaf name — atomically replacing any stale copy — and hands
+    /// it to the OS player via the Launcher. The library file itself is
+    /// never passed out; failures surface as a short note in the group.
+    /// </summary>
+    private async Task PlayAudioAsync(bool original)
+    {
+        var name = original
+            ? _song?.Document.Metadata.OriginalAudio
+            : _song?.Document.Metadata.RecordedAudio;
+        if (name is null || _song is null || _openingAudio)
+            return; // rapid double-taps fold into the in-flight open
+        _openingAudio = true;
+        var dir = Path.Combine(FileSystem.Current.CacheDirectory, "audio");
+        var tmp = Path.Combine(dir, $"{name}.{Guid.NewGuid():N}.tmp");
+        var tmpOwned = false;
+        try
+        {
+            await using var stream = await _f.Session.OpenSongAudioAsync(_song.Document.Id, name);
+            if (stream is null)
+            {
+                ShowAudioStatus("Couldn't open the audio — reopen the chart and try again.");
+                return;
+            }
+            Directory.CreateDirectory(dir);
+            var target = Path.Combine(dir, name);
+            // bounded copy — the stream is never trusted to stop at the cap
+            using (var outFile = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                tmpOwned = true;
+                var buffer = new byte[81920];
+                long total = 0;
+                int n;
+                while ((n = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                {
+                    total += n;
+                    if (total > SongAudioReference.MaxBytes)
+                        throw new InvalidDataException("The audio file exceeds the 25 MB limit.");
+                    await outFile.WriteAsync(buffer, 0, n);
+                }
+            }
+            File.Move(tmp, target, overwrite: true);
+            tmpOwned = false; // it became the cache entry — not ours to clean
+            var opened = await Launcher.Default.OpenAsync(
+                new OpenFileRequest("Play recording", new ReadOnlyFile(target, "audio/mpeg")));
+            ShowAudioStatus(opened ? null : "No app on this device can play MP3 audio.");
+        }
+        catch (Exception ex)
+        {
+            ShowAudioStatus($"Couldn't play the audio — {ex.Message}");
+        }
+        finally
+        {
+            _openingAudio = false;
+            if (tmpOwned)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    private void ShowAudioStatus(string? text)
+    {
+        if (_audioNote is not null)
+            _audioNote.Text = text;
     }
 
     private Picker SpeedPicker()
@@ -830,6 +994,59 @@ internal sealed class NativeReaderView : ContentView
         return picker;
     }
 
+    /// <summary>Compact stepper — small min-width so transpose/capo pairs
+    /// fit beside each other on a phone.</summary>
+    private static Button StepperButton(string text, string name, Action act)
+    {
+        var b = new Button { Text = text, Padding = new Thickness(6, 0), MinimumWidthRequest = 40, MinimumHeightRequest = 36 };
+        SemanticProperties.SetDescription(b, name);
+        b.Clicked += (_, _) => act();
+        return b;
+    }
+
+    /// <summary>The stepper's center value — reads as ink, and tapping it
+    /// resets when <paramref name="reset"/> is supplied (semantics + tooltip
+    /// announce the affordance, no separate Reset button).</summary>
+    private static Button ValueButton(string text, string name, Action? reset)
+    {
+        var b = new Button
+        {
+            Text = text,
+            Padding = new Thickness(2, 0),
+            WidthRequest = 36,
+            BackgroundColor = Colors.Transparent,
+            BorderWidth = 0,
+        };
+        b.SetAppThemeColor(Button.TextColorProperty,
+            Color.FromArgb(AppPalette.InkLight), Color.FromArgb(AppPalette.InkDark));
+        SemanticProperties.SetDescription(b, name);
+        if (reset is not null)
+        {
+            SemanticProperties.SetHint(b, "Activates reset");
+            ToolTipProperties.SetText(b, "Reset");
+            b.Clicked += (_, _) => reset();
+        }
+        return b;
+    }
+
+    /// <summary>One column of the Android transpose/capo pair — header over
+    /// centered −/value/+ controls.</summary>
+    private static VerticalStackLayout StepperColumn(
+        string header, string? hint,
+        string downText, string downName, Action onDown,
+        string valueText, string valueName, Action? onReset,
+        string upText, string upName, Action onUp)
+    {
+        var head = new Label { Text = header, FontSize = 11, Opacity = 0.7, HorizontalTextAlignment = TextAlignment.Center };
+        if (hint is not null)
+            SemanticProperties.SetHint(head, hint);
+        var controls = new HorizontalStackLayout { Spacing = 4, HorizontalOptions = LayoutOptions.Center };
+        controls.Children.Add(StepperButton(downText, downName, onDown));
+        controls.Children.Add(ValueButton(valueText, valueName, onReset));
+        controls.Children.Add(StepperButton(upText, upName, onUp));
+        return new VerticalStackLayout { Spacing = 2, Children = { head, controls } };
+    }
+
     private void BumpFont(double delta)
     {
         _fontScale = Math.Clamp(_fontScale + delta, ReaderSettings.MinFontScale, ReaderSettings.MaxFontScale);
@@ -848,11 +1065,15 @@ internal sealed class NativeReaderView : ContentView
         _ = RebuildAsync(keepPosition: true);
     }
 
-    private void CapoBy(int delta)
+    private void CapoBy(int delta) =>
+        SetCapoOverride(Math.Clamp(EffectiveCapo + delta, ReaderSettings.MinCapo, ReaderSettings.MaxCapo));
+
+    /// <summary>null clears the override — the chart's own capo shows again.</summary>
+    private void SetCapoOverride(int? value)
     {
-        _capoOverride = Math.Clamp(EffectiveCapo + delta, ReaderSettings.MinCapo, ReaderSettings.MaxCapo);
+        _capoOverride = value;
         SaveViewState();
-        BuildTools(); // refresh the "None"/fret label immediately
+        BuildTools(); // refresh the fret label immediately
         _ = RebuildAsync(keepPosition: true);
     }
 

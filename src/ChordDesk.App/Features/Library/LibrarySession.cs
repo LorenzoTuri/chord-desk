@@ -244,6 +244,17 @@ public sealed class LibrarySession : IDisposable
     public Task DeleteSongAsync(SongSnapshot expected) =>
         MutateAsync(repo => repo.DeleteSongAsync(expected));
 
+    /// <summary>Opens a read-only stream for a referenced audio attachment —
+    /// null when closed, missing or unreferenced. The caller owns the
+    /// returned stream.</summary>
+    public Task<Stream?> OpenSongAudioAsync(Guid songId, string fileName)
+    {
+        var repo = _repo;
+        return repo is null
+            ? Task.FromResult<Stream?>(null)
+            : Task.Run(() => repo.OpenSongAudioAsync(songId, fileName));
+    }
+
     /// <summary>Saves a setlist. Pass the loaded setlist's
     /// <see cref="Setlist.Revision"/> for an optimistic update; null is a
     /// create-only write. Returns the setlist carrying its new revision.</summary>

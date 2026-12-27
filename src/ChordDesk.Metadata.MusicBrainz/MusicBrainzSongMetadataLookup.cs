@@ -97,13 +97,20 @@ public sealed class MusicBrainzSongMetadataLookup : ISongMetadataLookup, IDispos
     private static string BuildUri(string query) =>
         $"{Endpoint}?query={Uri.EscapeDataString(query)}&limit={MaxResults}&fmt=json";
 
-    /// <summary>One GET honoring the 1 req/s serialization, with a single
-    /// bounded retry for 429/503; any other failure surfaces as a clear
+    /// <summary>Total attempts per query — the initial request plus bounded
+    /// retries; every attempt shares the caller's 10 s budget.</summary>
+    private const int MaxAttempts = 3;
+
+    /// <summary>One GET honoring the 1 req/s serialization, with bounded
+    /// retries for transient failures only — transport errors, 408/429 and
+    /// 5xx. Delay is 1 s then 2 s, raised to Retry-After (never beyond
+    /// <see cref="MaxRetryDelay"/>). Permanent statuses, cancellation and
+    /// unparseable bodies never retry; any failure surfaces as a clear
     /// <see cref="MetadataLookupException"/>.</summary>
     private async Task<IReadOnlyList<RecordingSuggestion>> FetchAsync(string uri, CancellationToken cancellationToken)
     {
         HttpResponseMessage? response = null;
-        for (var attempt = 0; ; attempt++)
+        for (var attempt = 1; ; attempt++)
         {
             // Serialize at one request per second on a monotonic clock —
             // MusicBrainz rate-limits anonymous callers. Every network
@@ -119,19 +126,28 @@ public sealed class MusicBrainzSongMetadataLookup : ISongMetadataLookup, IDispos
             request.Headers.TryAddWithoutValidation("Accept", "application/json");
 
             _lastRequestTick = Environment.TickCount64;
-            response = await _client
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                response = await _client
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (attempt < MaxAttempts && IsTransient(ex.StatusCode))
+            {
+                // transport failure (DNS, reset, timeout) — no response or a
+                // transient status surfaced as an exception; back off once more
+                await Task.Delay(Backoff(attempt), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
 
-            var retryable = response.StatusCode is HttpStatusCode.TooManyRequests
-                or HttpStatusCode.ServiceUnavailable;
-            if (attempt > 0 || !retryable)
+            if (attempt >= MaxAttempts || !IsTransient(response.StatusCode))
                 break;
 
-            var delay = RetryDelay(response);
+            var delay = RetryDelay(response, attempt);
             if (delay is null)
                 break; // service asked for longer than our cap — surface busy
             response.Dispose();
+            response = null;
             await Task.Delay(delay.Value, cancellationToken).ConfigureAwait(false);
         }
 
@@ -141,8 +157,7 @@ public sealed class MusicBrainzSongMetadataLookup : ISongMetadataLookup, IDispos
             {
                 var code = (int)response.StatusCode;
                 throw new MetadataLookupException(
-                    response.StatusCode is HttpStatusCode.TooManyRequests
-                        or HttpStatusCode.ServiceUnavailable
+                    IsTransient(response.StatusCode)
                         ? $"MusicBrainz is busy right now (HTTP {code}) — try again in a moment."
                         : $"MusicBrainz returned HTTP {code}.");
             }
@@ -159,10 +174,23 @@ public sealed class MusicBrainzSongMetadataLookup : ISongMetadataLookup, IDispos
         }
     }
 
-    /// <summary>Bounded backoff: honor Retry-After (delta or HTTP-date) only
-    /// up to <see cref="MaxRetryDelay"/>; a longer requested wait returns
-    /// <see langword="null"/> — we never retry earlier than the service asked.</summary>
-    private static TimeSpan? RetryDelay(HttpResponseMessage response)
+    /// <summary>Transient = worth one more attempt: no response at all
+    /// (transport error), 408, 429 or any 5xx. Anything else — 4xx,
+    /// cancellation — is permanent and never retried.</summary>
+    private static bool IsTransient(HttpStatusCode? status) =>
+        status is null
+        || status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+        || (int)status >= 500;
+
+    /// <summary>Retry backoff: 1 s after the first failure, 2 s after the second.</summary>
+    private static TimeSpan Backoff(int attempt) =>
+        attempt <= 1 ? TimeSpan.FromSeconds(1) : TimeSpan.FromSeconds(2);
+
+    /// <summary>Bounded backoff: honor Retry-After (delta or HTTP-date) when
+    /// it exceeds the plain backoff, only up to <see cref="MaxRetryDelay"/> —
+    /// a longer requested wait returns <see langword="null"/>; we never
+    /// retry earlier than the service asked.</summary>
+    private static TimeSpan? RetryDelay(HttpResponseMessage response, int attempt)
     {
         var retryAfter = response.Headers.RetryAfter;
         var delta = retryAfter?.Delta
@@ -171,10 +199,10 @@ public sealed class MusicBrainzSongMetadataLookup : ISongMetadataLookup, IDispos
         {
             if (d > MaxRetryDelay)
                 return null;
-            if (d > TimeSpan.Zero)
+            if (d > TimeSpan.Zero && d > Backoff(attempt))
                 return d;
         }
-        return MinInterval;
+        return Backoff(attempt);
     }
 
     /// <summary>Quoted Lucene phrase — backslashes and quotes are escaped so

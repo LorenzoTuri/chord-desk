@@ -91,8 +91,13 @@ internal sealed class NativeShell : Shell
         Items.Add(Flyout("Library", () => new NativeLibraryPage(features)));
         Items.Add(Flyout("Setlists", () => new NativeSetlistsPage(features)));
         Items.Add(Flyout("Import", () => new NativeImportPage(features,
-            draft => OpenModal(new Songs.SongEditorView(features, draft.Document, null, draft.Warnings,
-                initialMetadata: draft.SongMetadataSidecar).CreatePage()))));
+            (draft, saved) =>
+            {
+                var editor = new Songs.SongEditorView(features, draft.Document, null, draft.Warnings,
+                    initialMetadata: draft.SongMetadataSidecar);
+                editor.FirstSaved += saved; // retires the import's inputs only after the first commit
+                OpenModal(editor.CreatePage());
+            })));
         Items.Add(Flyout("Tools", () => new NativeToolsPage(features)));
         Items.Add(Flyout("Sync", () => new NativeSyncPage(features)));
         Items.Add(Flyout("Settings", () => new NativeSettingsPage(features)));

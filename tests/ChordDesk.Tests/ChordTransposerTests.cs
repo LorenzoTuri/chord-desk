@@ -193,4 +193,33 @@ public class ChordTransposerTests
         Assert.Equal(token, ChordTransposer.FormatDisplay(token, 2, false, ChordNaming.English));
         Assert.Equal(token, ChordTransposer.FormatDisplay(token, 0, false, ChordNaming.Italian));
     }
+
+    // ---- Simplify: display-only collapse to the bare root ----
+
+    [Theory]
+    [InlineData("C", "C")]
+    [InlineData("Cmaj7", "C")]
+    [InlineData("C7(b9)", "C")]
+    [InlineData("Csus4", "C")]
+    [InlineData("C/E", "C")]              // slash bass dropped
+    [InlineData("EM", "E")]               // uppercase M is major, not minor
+    [InlineData("Emaj7", "E")]
+    [InlineData("Am7/G", "Am")]
+    [InlineData("Amin", "Am")]
+    [InlineData("Adim", "Am")]
+    [InlineData("Cm(maj7)", "Cm")]
+    [InlineData("F#m7b5", "F#m")]         // written accidental kept
+    [InlineData("Bbm7", "Bbm")]
+    [InlineData("DO7+", "DO")]            // Italian spelling kept
+    [InlineData("MIm7", "MIm")]
+    [InlineData("LAm9", "LAm")]
+    [InlineData("SOL/SI", "SOL")]
+    [InlineData("Dance", "Dance")]        // not a chord → untouched
+    [InlineData("CXY", "CXY")]
+    [InlineData("N.C.", "N.C.")]
+    [InlineData("", "")]
+    public void Simplify_collapses_to_bare_root(string token, string expected)
+    {
+        Assert.Equal(expected, ChordTransposer.Simplify(token));
+    }
 }

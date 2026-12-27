@@ -15,7 +15,8 @@ namespace ChordDesk.App.Features.Printing;
 /// </summary>
 public static class PrintHtmlBuilder
 {
-    public static string Build(PrintRequest request, bool useReaderSettings, bool darkPreview = false)
+    public static string Build(PrintRequest request, bool useReaderSettings, bool darkPreview = false,
+        bool simplify = false)
     {
         var document = request.Song.Document;
         var chart = SheetParser.ForDocument(document, request.Song.Images);
@@ -36,7 +37,7 @@ public static class PrintHtmlBuilder
             MetaLine(document.Metadata, capo, transpose),
             transpose, request.PreferFlats, ChordNaming.Original,
             interactive: false, extraClass: " print",
-            subtitle: document.Metadata.Subtitle);
+            subtitle: document.Metadata.Subtitle, simplify: simplify);
 
         sb.Append("</body></html>");
         return sb.ToString();
@@ -62,7 +63,8 @@ public static class PrintHtmlBuilder
         ChordNaming naming,
         bool interactive,
         string? extraClass = null,
-        string? subtitle = null)
+        string? subtitle = null,
+        bool simplify = false)
     {
         sb.Append("<div class=\"sheet").Append(extraClass).Append("\">");
 
@@ -99,7 +101,7 @@ public static class PrintHtmlBuilder
                 if (line.Notation == ChordProNotationKind.Grid && line.Literal is { } grid)
                 {
                     RenderGridLine(sb, grid, line.Id, line.GridBeats,
-                        transpose, preferFlats, naming, interactive);
+                        transpose, preferFlats, naming, interactive, simplify);
                     continue;
                 }
                 if (line.Image is { } image)
@@ -133,7 +135,7 @@ public static class PrintHtmlBuilder
                 sb.Append("\" data-bid=\"").Append(Enc(line.Id)).Append("\">");
                 foreach (var unit in line.Units)
                 {
-                    var chord = DisplayChord(unit.Chord, transpose, preferFlats, naming);
+                    var chord = DisplayChord(unit.Chord, transpose, preferFlats, naming, simplify);
                     var clickable = interactive && unit.Chord is not null
                         && ChordTransposer.IsChordToken(unit.Chord);
                     sb.Append("<span class=\"cu\">");
@@ -187,8 +189,11 @@ public static class PrintHtmlBuilder
         return parts.Count == 0 ? null : string.Join("  ·  ", parts);
     }
 
-    private static string? DisplayChord(string? chord, int transpose, bool preferFlats, ChordNaming naming)
+    private static string? DisplayChord(string? chord, int transpose, bool preferFlats, ChordNaming naming,
+        bool simplify)
     {
+        if (simplify && chord is not null)
+            chord = ChordTransposer.Simplify(chord); // bare chord first, then transpose+naming
         if (chord is null || (transpose == 0 && naming == ChordNaming.Original))
             return chord;
         return ChordTransposer.FormatDisplay(chord, transpose, preferFlats, naming);
@@ -210,7 +215,7 @@ public static class PrintHtmlBuilder
     /// </summary>
     private static void RenderGridLine(
         StringBuilder sb, string literal, string id, int gridBeats,
-        int transpose, bool preferFlats, ChordNaming naming, bool interactive)
+        int transpose, bool preferFlats, ChordNaming naming, bool interactive, bool simplify)
     {
         var segs = TokenizeGrid(literal);
         var firstBar = -1;
@@ -265,7 +270,7 @@ public static class PrintHtmlBuilder
             var barred = firstBar >= 0 && i >= firstBar && i <= lastBar;
             if (barred && ChordTransposer.IsChordToken(seg.Text))
             {
-                var chord = DisplayChord(seg.Text, transpose, preferFlats, naming)!;
+                var chord = DisplayChord(seg.Text, transpose, preferFlats, naming, simplify)!;
                 if (interactive)
                 {
                     sb.Append("<button type=\"button\" class=\"ch chord-trigger\" data-chord-token=\"")

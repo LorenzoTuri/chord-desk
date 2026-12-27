@@ -22,11 +22,16 @@ internal sealed class LibraryBrowserView : ContentView
     private readonly SearchBar _search = new() { Placeholder = "Search title, artist, tag…" };
     private readonly Picker _artist = new() { Title = "Artist", MinimumWidthRequest = 138 };
     private readonly Picker _tag = new() { Title = "Tag", MinimumWidthRequest = 138 };
-    private readonly Label _count = new() { FontSize = 11, Opacity = 0.6, Margin = new Thickness(16, 4, 16, 6) };
+    private readonly Picker _sort = new() { Title = "Sort songs", MinimumWidthRequest = 110 };
+    private readonly Label _count = new() { FontSize = 11, Opacity = 0.6, Margin = new Thickness(16, 4, 16, 6), VerticalOptions = LayoutOptions.Center };
     private IReadOnlyList<ChordDesk.Core.Songs.SongSummary> _songs = Array.Empty<ChordDesk.Core.Songs.SongSummary>();
 
     /// <summary>Raised with the tapped song's id (forwarded from the list).</summary>
     public event Action<Guid>? SongOpened;
+
+    /// <summary>Forwarded from the list's row icon buttons.</summary>
+    public event Action<Guid>? SongEditRequested;
+    public event Action<Guid>? SongDeleteRequested;
 
     public LibraryBrowserView(string? rowAction = null)
     {
@@ -38,12 +43,19 @@ internal sealed class LibraryBrowserView : ContentView
         // already label them
         _artist.Title = null;
         _tag.Title = null;
+        _sort.Title = null;
         SemanticProperties.SetDescription(_artist, "Artist filter");
         SemanticProperties.SetDescription(_tag, "Tag filter");
 #endif
+        SemanticProperties.SetDescription(_sort, "Sort songs");
+        _sort.ItemsSource = new[] { "Title", "Artist" };
+        _sort.SelectedIndex = 0;
         _search.TextChanged += (_, _) => Apply();
         _artist.SelectedIndexChanged += (_, _) => Apply();
         _tag.SelectedIndexChanged += (_, _) => Apply();
+        _sort.SelectedIndexChanged += (_, _) => Apply();
+        _list.SongEditRequested += id => SongEditRequested?.Invoke(id);
+        _list.SongDeleteRequested += id => SongDeleteRequested?.Invoke(id);
         _list.SongOpened += id =>
         {
             // library mode only: opening a song leaves the filtered list —
@@ -108,8 +120,22 @@ internal sealed class LibraryBrowserView : ContentView
                 new RowDefinition(GridLength.Star),
             },
         };
+        // sort order sits beside the count — a quiet secondary control,
+        // not a fourth filter competing with artist/tag
+        var countRow = new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition(GridLength.Star),
+                new ColumnDefinition(GridLength.Auto),
+            },
+        };
+        countRow.Add(_count, 0, 0);
+        _sort.Margin = new Thickness(0, 0, 8, 0);
+        countRow.Add(_sort, 1, 0);
+
         grid.Add(bar, 0, 0);
-        grid.Add(_count, 0, 1);
+        grid.Add(countRow, 0, 1);
         grid.Add(_list, 0, 2);
         Content = grid;
     }
@@ -153,11 +179,30 @@ internal sealed class LibraryBrowserView : ContentView
             ? new HashSet<string> { tag }
             : null;
         var results = LibrarySearch.Find(_songs, _search.Text, artist, tagSet);
-        _list.SetSongs(results);
+        _list.SetSongs(Sorted(results));
         _count.Text = _songs.Count == 0
             ? "No songs yet"
             : results.Count == _songs.Count
                 ? $"{_songs.Count:N0} songs"
                 : $"{results.Count:N0} of {_songs.Count:N0} songs match";
+    }
+
+    /// <summary>Display order — culture-aware, always ends on the song id so
+    /// equal keys stay stable across refreshes. Artist order puts untitled
+    /// artists last, then artist/title; Title order is title then artist.</summary>
+    private IReadOnlyList<ChordDesk.Core.Songs.SongSummary> Sorted(
+        IReadOnlyList<ChordDesk.Core.Songs.SongSummary> songs)
+    {
+        var culture = StringComparer.CurrentCultureIgnoreCase;
+        return _sort.SelectedIndex == 1 // "Artist"
+            ? songs.OrderBy(s => string.IsNullOrWhiteSpace(s.Artist))
+                .ThenBy(s => s.Artist ?? string.Empty, culture)
+                .ThenBy(s => s.Title, culture)
+                .ThenBy(s => s.Id)
+                .ToArray()
+            : songs.OrderBy(s => s.Title, culture)
+                .ThenBy(s => s.Artist ?? string.Empty, culture)
+                .ThenBy(s => s.Id)
+                .ToArray();
     }
 }

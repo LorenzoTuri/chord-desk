@@ -31,9 +31,16 @@ public enum SyncItemKind
 /// <param name="Properties">Optional bag of logical item metadata (keys →
 /// arbitrary JSON). Never carries auth tokens, account details, or local
 /// paths — it travels verbatim with the item.</param>
+/// <param name="Resources">Songs only — the flat safe leaf names of the
+/// companion files the chart references (PNG images and MP3 audio), the
+/// same list <c>SongResources.ReferencedFiles</c> produces. Declared so a
+/// device can recognize companion files before fetching them — it never
+/// authorizes deleting or owning a file on its own. <c>null</c> (or a
+/// sidecar without the key) means "unknown", not "none".</param>
 public sealed record SyncItemMetadata(
     SyncItemKind Kind,
     Guid ItemId,
     DateTimeOffset? ChangedAtUtc,
     string? ContentFingerprint,
-    IReadOnlyDictionary<string, JsonElement>? Properties = null);
+    IReadOnlyDictionary<string, JsonElement>? Properties = null,
+    IReadOnlyList<string>? Resources = null);
