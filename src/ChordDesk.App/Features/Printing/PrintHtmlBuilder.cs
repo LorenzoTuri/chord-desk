@@ -212,6 +212,13 @@ public static class PrintHtmlBuilder
     /// or trailing comment text, fillers (<c>.</c> <c>/</c> <c>%</c>
     /// <c>%%</c> <c>~</c>) and unknown symbols stay literal — nothing is
     /// evaluated or dropped.
+    /// A bare <c>s</c>/<c>S</c> token immediately after the first bar marks
+    /// a strum row (<c>sheet-strum</c>): the marker itself is omitted,
+    /// strum pseudo-chords render as labelled arrow glyphs (never
+    /// transposed or clickable — real chords in the same row still are),
+    /// <c>~</c> becomes a subdivision spacer instead of a literal tilde,
+    /// and lowercase <c>s</c> drops the bar glyphs while the measure
+    /// structure is kept.
     /// </summary>
     private static void RenderGridLine(
         StringBuilder sb, string literal, string id, int gridBeats,
@@ -228,12 +235,25 @@ public static class PrintHtmlBuilder
                 lastBar = i;
             }
         }
+        // `s` immediately after the opening bar — a Word segment, never
+        // inside whitespace and never a partial word — declares a strum row
+        var strumMarker = -1;
+        if (firstBar >= 0 && firstBar + 1 < lastBar
+            && segs[firstBar + 1] is { Kind: GridSegKind.Word, Text: "s" or "S" })
+        {
+            strumMarker = firstBar + 1;
+        }
+        var showBars = strumMarker < 0 || segs[strumMarker].Text == "S";
 
-        sb.Append("<div class=\"sheet-line sheet-grid sheet-notation\" data-bid=\"")
-          .Append(Enc(id)).Append("\"><span class=\"sheet-grid-line\">");
+        sb.Append("<div class=\"sheet-line sheet-grid sheet-notation");
+        if (strumMarker >= 0)
+            sb.Append(" sheet-strum");
+        sb.Append("\" data-bid=\"").Append(Enc(id)).Append("\"><span class=\"sheet-grid-line\">");
         var measureOpen = false;
         for (var i = 0; i < segs.Count; i++)
         {
+            if (i == strumMarker)
+                continue; // the marker declares the row — it is not content
             var seg = segs[i];
             if (seg.Kind == GridSegKind.Space)
             {
@@ -247,7 +267,8 @@ public static class PrintHtmlBuilder
                     sb.Append("</span>");
                     measureOpen = false;
                 }
-                sb.Append("<span class=\"sheet-grid-bar\">").Append(Enc(seg.Text)).Append("</span>");
+                if (showBars)
+                    sb.Append("<span class=\"sheet-grid-bar\">").Append(Enc(seg.Text)).Append("</span>");
                 // the closing bar ends the last measure — never open an
                 // empty trailing one (trailing text stays a plain token)
                 if (i < lastBar)
@@ -264,11 +285,25 @@ public static class PrintHtmlBuilder
             }
             if (seg.Kind == GridSegKind.Tilde)
             {
-                sb.Append("<span class=\"sheet-grid-fill\">~</span>");
+                // subdivision inside a strum row's bars: a small
+                // silent-beat spacer — margin tildes stay literal
+                sb.Append(strumMarker >= 0 && i > firstBar && i < lastBar
+                    ? "<span class=\"sheet-strum-tie\"></span>"
+                    : "<span class=\"sheet-grid-fill\">~</span>");
                 continue;
             }
             var barred = firstBar >= 0 && i >= firstBar && i <= lastBar;
-            if (barred && ChordTransposer.IsChordToken(seg.Text))
+            if (barred && strumMarker >= 0 && TryGetStrumMark(seg.Text) is { } mark)
+            {
+                // a strum pseudo-chord: glyph with the spelled-out
+                // description for assistive tech and hover — never a
+                // chord trigger, never transposed or simplified
+                sb.Append("<span class=\"sheet-strum-mark\" role=\"img\" aria-label=\"")
+                  .Append(Enc(mark.Description)).Append("\" title=\"")
+                  .Append(Enc(mark.Description)).Append("\">")
+                  .Append(Enc(mark.Glyph)).Append("</span>");
+            }
+            else if (barred && ChordTransposer.IsChordToken(seg.Text))
             {
                 var chord = DisplayChord(seg.Text, transpose, preferFlats, naming, simplify)!;
                 if (interactive)
@@ -296,6 +331,34 @@ public static class PrintHtmlBuilder
             sb.Append("</span>");
         sb.Append("</span></div>");
     }
+
+    /// <summary>A barred strum token → its glyph and spelled-out meaning —
+    /// the lowercase pseudo-chords of the strum standard only (<c>D</c>
+    /// still renders as a real chord, <c>U</c> and other unknown tokens
+    /// stay literal). Combined accents compose so every mark stays
+    /// legible.</summary>
+    private static (string Glyph, string Description)? TryGetStrumMark(string token) =>
+        token switch
+        {
+            "d" or "dn" => ("\u2193", "Strum down"),
+            "u" or "up" => ("\u2191", "Strum up"),
+            "d+" or "dn+" => ("\u2193+", "Accented strum down"),
+            "u+" or "up+" => ("\u2191+", "Accented strum up"),
+            "da" => ("\u2193~", "Arpeggio strum down"),
+            "ua" => ("\u2191~", "Arpeggio strum up"),
+            "da+" => ("\u2193~+", "Accented arpeggio strum down"),
+            "ua+" => ("\u2191~+", "Accented arpeggio strum up"),
+            "dx" => ("\u2193\u00d7", "Muted strum down"),
+            "ux" => ("\u2191\u00d7", "Muted strum up"),
+            "dx+" => ("\u2193\u00d7+", "Accented muted strum down"),
+            "ux+" => ("\u2191\u00d7+", "Accented muted strum up"),
+            "ds" => ("\u2193\u2022", "Staccato strum down"),
+            "us" => ("\u2191\u2022", "Staccato strum up"),
+            "ds+" => ("\u2193\u2022+", "Accented staccato strum down"),
+            "us+" => ("\u2191\u2022+", "Accented staccato strum up"),
+            "x" => ("\u00d7", "Muted strum"),
+            _ => null,
+        };
 
     /// <summary>Splits a grid row into whitespace runs, bar segments
     /// (<c>|</c> <c>|:</c> <c>:|</c> <c>:|:</c> <c>||</c> <c>|.</c> <c>|1</c>
@@ -392,6 +455,14 @@ public static class PrintHtmlBuilder
         .sheet-grid-bar { padding-inline: 0.08em; }
         .sheet-grid-measure { display: inline-block; min-width: 2.2em; padding-inline: 0.12em; }
         .sheet-grid .ch { font-weight: 600; font-family: Consolas, monospace; }
+        /* strum rows — arrow glyphs inherit the theme ink; the tie is a
+           silent subdivision spacer, never a literal tilde */
+        .sheet-strum-mark {
+            display: inline-block; min-width: 1.15em; text-align: center;
+            font-weight: 600; font-size: 1.05em;
+        }
+        .sheet-strum-tie { display: inline-block; width: 0.55em; }
+        .sheet-strum .sheet-grid-fill { opacity: 0.55; }
         .sheet-image-caption { font-size: 0.85em; margin-top: 0.15em; }
         .sheet-line.comment-box .ly { border: 1px solid; border-radius: 3px; padding: 0.1em 0.45em; }
         .sheet-line.comment-highlight .ly { background: {{AppPalette.CommentHighlight}}; padding: 0.1em 0.3em; }

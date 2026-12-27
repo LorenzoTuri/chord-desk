@@ -74,6 +74,10 @@ internal sealed class SongEditorView : WorkspaceTaskView
     private readonly Button _detailsButton = new() { Text = "Song details", FontSize = 13 };
     private readonly ScrollView _sourceScroll;
     private readonly Grid _work;
+    private Grid _editorLayout = null!; // the outer toolbar/work/footer grid
+    private View _toolbar = null!;
+    private View _footer = null!;
+    private StrumPatternEditor? _strumEditor;
     private readonly ContentView _previewHost = new() { IsVisible = false }; // inactive WebView never loads
     private WebView? _preview;
     private Action? _refreshPreview;
@@ -288,6 +292,9 @@ internal sealed class SongEditorView : WorkspaceTaskView
         {
             Content = new VerticalStackLayout { Children = { _status, buttons } },
         };
+        _editorLayout = outer;
+        _toolbar = toolbar;
+        _footer = footer;
         outer.Add(toolbar, 0, 0);
         outer.Add(_work, 0, 1);
         outer.Add(footer, 0, 2);
@@ -779,7 +786,7 @@ internal sealed class SongEditorView : WorkspaceTaskView
 
     private async Task InsertChordAsync()
     {
-        if (_insertInProgress || _closing || !_sourceVisible)
+        if (_insertInProgress || _closing || !_sourceVisible || _strumEditor is not null)
             return;
         var sel = CaptureBodySelection(); // before any dialog steals focus
         _insertInProgress = true;
@@ -814,7 +821,7 @@ internal sealed class SongEditorView : WorkspaceTaskView
 
     private async Task InsertBlockAsync()
     {
-        if (_insertInProgress || _closing || !_sourceVisible)
+        if (_insertInProgress || _closing || !_sourceVisible || _strumEditor is not null)
             return;
         var sel = CaptureBodySelection();
         _insertInProgress = true;
@@ -824,6 +831,7 @@ internal sealed class SongEditorView : WorkspaceTaskView
             var choice = await DialogOwner.DisplayActionSheetAsync(
                 "Insert ChordPro block", "Cancel", null,
                 "Verse", "Chorus", "Bridge", "Tab", "Chord grid",
+                "Strumming pattern…",
                 "Section…", "Comment…", "Italic comment…", "Boxed comment…",
                 "Highlight…", "Image…");
             ChordProEditorBlock kind;
@@ -835,6 +843,9 @@ internal sealed class SongEditorView : WorkspaceTaskView
                 case "Bridge": kind = ChordProEditorBlock.Bridge; break;
                 case "Tab": kind = ChordProEditorBlock.Tab; break;
                 case "Chord grid": kind = ChordProEditorBlock.Grid; break;
+                case "Strumming pattern…":
+                    ShowStrumEditor(CaretOrEnd(sel));
+                    return;
                 case "Section…":
                     kind = ChordProEditorBlock.Section;
                     label = await DialogOwner.DisplayPromptAsync(
@@ -883,6 +894,82 @@ internal sealed class SongEditorView : WorkspaceTaskView
             _insertInProgress = false;
             UpdateInsertButtons();
         }
+    }
+
+    /// <summary>
+    /// The strum builder replaces the work area in place — the toolbar and
+    /// footer are hidden while it is open so nothing else can write the
+    /// body underneath it. Cancel never produces an edit; Add/Update and
+    /// Remove close the panel first, then apply through the normal
+    /// body-edit path (stale-source guard, undo, autosave, preview).
+    /// </summary>
+    private void ShowStrumEditor(BodySelection sel)
+    {
+        if (_strumEditor is not null)
+            return;
+        var strokes = ChordProStrumPattern.Read(sel.Source, out var unsupported);
+        if (unsupported)
+        {
+            SetStatus("This chart has a strumming pattern the builder can't " +
+                "open — it was written for a different layout. Edit it in the body source.");
+            return;
+        }
+        var editor = new StrumPatternEditor(strokes,
+            apply: pattern =>
+            {
+                CloseStrumEditor();
+                ApplyStrumEdit(sel, pattern);
+            },
+            remove: () =>
+            {
+                CloseStrumEditor();
+                ApplyStrumEdit(sel, Array.Empty<StrumStroke>());
+            },
+            cancel: CloseStrumEditor);
+        _strumEditor = editor;
+        _work.IsVisible = false;
+        _toolbar.IsVisible = false;
+        _footer.IsVisible = false;
+        _editorLayout.Add(editor, 0, 1);
+    }
+
+    private void CloseStrumEditor()
+    {
+        if (_strumEditor is null)
+            return;
+        _editorLayout.Remove(_strumEditor);
+        _strumEditor = null;
+        _work.IsVisible = true;
+        _toolbar.IsVisible = true;
+        _footer.IsVisible = true;
+        UpdateInsertButtons();
+        _body.Focus();
+    }
+
+    private void ApplyStrumEdit(BodySelection sel, IReadOnlyList<StrumStroke> strokes)
+    {
+        ChordProEditorEdit edit;
+        try
+        {
+            edit = ChordProStrumPattern.Apply(sel.Source, strokes, sel.Newline);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
+        {
+            SetStatus("The strumming pattern can't be rewritten — edit it in the body source.");
+            return;
+        }
+        ApplyBodyEdit(sel, edit);
+    }
+
+    /// <summary>Back closes the strum builder before the task itself.</summary>
+    public override bool OnBackRequested()
+    {
+        if (_strumEditor is not null)
+        {
+            CloseStrumEditor();
+            return true;
+        }
+        return base.OnBackRequested();
     }
 
     /// <summary>Single source of truth for the insert buttons: an open

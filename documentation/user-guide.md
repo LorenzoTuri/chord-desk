@@ -93,8 +93,9 @@ and lets you tick which suggested fields to apply. Duration accepts
 structure. An icon bar pinned above the editor inserts both without
 remembering syntax: **Chord** prompts for a chord and drops `[Chord]`
 at the caret (selected text is kept), and **Block** offers Verse,
-Chorus, Bridge, **Tab**, **Chord grid**, a named Section, a Comment
-(plain, italic, boxed or highlight), or **Image…** — pick a block with
+Chorus, Bridge, **Tab**, **Chord grid**, **Strumming pattern…**, a named
+Section, a Comment (plain, italic, boxed or highlight), or **Image…** —
+pick a block with
 lines selected and they're wrapped in `{start_of_…}`/`{end_of_…}`,
 otherwise an empty block lands at the caret. **Preview** toggles a
 rendered, read-only view in place — beside the source on wide windows,
@@ -122,6 +123,23 @@ Riff}`, `{start_of_grid: label="Intro"}`) titles the section, and
 `shape=8` or `2x4` sets a minimum measure width. Advanced strum glyphs,
 volta alignment and margin geometry aren't reformatted — the source text
 is preserved instead.
+
+A grid row that opens `|s …` or `|S …` is a **strumming pattern**: the
+strokes render as labelled arrow glyphs — `dn`/`d` ↓, `up`/`u` ↑, `x` ×,
+with `+` accent, `a` arpeggio, `x`/`s` muted/staccato suffixes — `~` is
+the "&" between beats and `.` an empty beat. Lowercase `s` hides the
+bar lines, uppercase `S` keeps them; the strokes never transpose,
+simplify or open chord diagrams, while real chords in the same row still
+do. **Block → Strumming pattern…** opens a small builder in place of the
+source: pick 2–8 beats, tap the on-beat/& cells to cycle rest → down →
+up → mute, then **Add/Update pattern** (or **Remove pattern** when one
+already exists). A new block lands at the top of the chart as the
+playing reference; editing an existing one rewrites it in place — and
+only a grid labelled exactly `Strumming pattern` belongs to the builder,
+so other named grids are never touched. It understands the standard
+one-bar form it writes; a hand-edited or more advanced labelled grid is
+left alone with a note instead of being overwritten — edit those in the
+source directly.
 
 The header form also carries **Subtitle** (a second line under the
 artist) and single-line **Notes** / **Copyright** fields alongside the

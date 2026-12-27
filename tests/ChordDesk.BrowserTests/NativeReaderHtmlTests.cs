@@ -716,4 +716,118 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
             await page.CloseAsync();
         }
     }
+
+    [Fact]
+    public async Task Lowercase_s_strum_row_hides_bars_and_renders_glyphs()
+    {
+        var doc = Doc("Song", "Artist",
+            "{start_of_grid shape=\"1x4\" label=\"Strumming pattern\"}\n"
+            + "|s dn . ~up dn~up |\n{end_of_grid}\n[C]la");
+        var page = await OpenReaderAsync(doc, preferredPages: 1, continuous: true);
+        try
+        {
+            var row = await page.EvaluateAsync<string>("document.querySelector('.sheet-strum')?.outerHTML ?? ''");
+            Assert.Contains("sheet-strum", row);
+            Assert.DoesNotContain("sheet-grid-bar", row);       // lowercase s: bars drawn as spacing only
+            Assert.Contains("sheet-grid-measure", row);         // measure math survives
+            Assert.Contains("sheet-strum-tie", row);            // ~ renders as a spacer, not a literal tilde
+            Assert.DoesNotContain(">~<", row);
+            var glyphs = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-strum .sheet-strum-mark'))"
+                + ".map(m => m.textContent))");
+            Assert.Equal("[\"↓\",\"↑\",\"↓\",\"↑\"]", glyphs);  // `.` stays a dim filler
+            Assert.Equal(1, await page.EvaluateAsync<int>(
+                "document.querySelectorAll('.sheet-strum').length")); // one row, no page duplication
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Uppercase_S_strum_row_keeps_bars_in_reader_and_print()
+    {
+        var doc = Doc("Song", "Artist",
+            "{start_of_grid shape=\"1x4\" label=\"Strumming pattern\"}\n"
+            + "|S dn . ~up dn~up |\n{end_of_grid}");
+        var page = await OpenReaderAsync(doc, preferredPages: 1, continuous: true);
+        try
+        {
+            var row = await page.EvaluateAsync<string>("document.querySelector('.sheet-strum')?.outerHTML ?? ''");
+            Assert.Contains("sheet-strum", row);
+            Assert.Contains("sheet-grid-bar", row);   // uppercase S: bars visible
+            Assert.DoesNotContain(">S<", row);        // marker itself omitted
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+        var snapshot = new SongSnapshot(doc, "song.cho", "rev1", new Dictionary<string, byte[]>());
+        var request = new PrintRequest(snapshot, Transpose: 0, CapoOverride: null,
+            PreferFlats: false, ReturnPath: null);
+        var print = PrintHtmlBuilder.Build(request, useReaderSettings: false);
+        Assert.Contains("sheet-strum", print);
+        Assert.Contains("sheet-strum-mark", print);
+        Assert.Contains("sheet-grid-bar", print);
+    }
+
+    [Fact]
+    public async Task Strum_marks_survive_transpose_and_simplify_but_chords_still_change()
+    {
+        var doc = Doc("Song", "Artist",
+            "{start_of_grid shape=\"1x4\" label=\"Strumming pattern\"}\n"
+            + "|s C dn ~up d+ ux ds x |\n{end_of_grid}");
+        var page = await OpenReaderAsync(doc, preferredPages: 1, continuous: true,
+            transpose: 2, simplify: true);
+        try
+        {
+            // strum marks keep their direction glyphs at +2 + simplify
+            var glyphs = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-strum .sheet-strum-mark'))"
+                + ".map(m => m.textContent))");
+            Assert.Equal("[\"↓\",\"↑\",\"↓+\",\"↑×\",\"↓•\",\"×\"]", glyphs);
+            // none of them is a chord trigger — the only trigger is the real chord
+            var triggers = await page.EvaluateAsync<int>(
+                "document.querySelectorAll('.sheet-strum .chord-trigger').length");
+            Assert.Equal(1, triggers);
+            // the real chord transposed and carries the trigger token
+            var chord = await page.EvaluateAsync<string>(
+                "document.querySelector('.sheet-strum .chord-trigger')?.textContent ?? ''");
+            Assert.Equal("D", chord); // C +2
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_plain_d_outside_a_strum_row_stays_a_normal_chord()
+    {
+        var doc = Doc("Song", "Artist",
+            "{start_of_grid shape=\"1x4\"}\n| d . u . |\n{end_of_grid}\n[d]la");
+        var page = await OpenReaderAsync(doc, preferredPages: 1, continuous: true,
+            transpose: 2);
+        try
+        {
+            Assert.Equal(0, await page.EvaluateAsync<int>(
+                "document.querySelectorAll('.sheet-strum, .sheet-strum-mark').length"));
+            // without the marker nothing becomes a strum glyph: `d` goes
+            // through the ordinary chord path and transposes, `u` is not a
+            // chord and stays a literal token
+            var tokens = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.chord-trigger'))"
+                + ".map(b => b.dataset.chordToken))");
+            Assert.Equal("[\"E\",\"E\"]", tokens); // grid d + inline [d], both +2
+            var literals = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-grid .sheet-grid-token'))"
+                + ".map(t => t.textContent))");
+            Assert.Equal("[\"u\"]", literals);
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+    }
 }

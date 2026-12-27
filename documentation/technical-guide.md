@@ -48,7 +48,15 @@ because the library root can switch at runtime.
   delimiters and blank rows), `ChordProEditorInsert`
   (`Chord`/`Block`/`SpliceBlockAbove` pure text transforms — CRLF/surrogate
   safe, first-newline convention, block wrap or skeleton caret placement —
-  driving the editor's + Chord/+ Block bar),
+  driving the editor's + Chord/+ Block bar), `ChordProStrumPattern` +
+  `StrumStroke` (the one-bar `label="Strumming pattern"` grid block: only
+  an exact label match claims the builder slot — other named grids are
+  ignored outright; `Read` → flat on/offbeat array or null, `unsupported`
+  for an owned grid that isn't the emitted one-row/`1xN`-shape or the
+  renderer's `|s` marker adjacency; `Apply` writes the standard form —
+  prepend for new, in-span replace preserving an authored `|S` marker,
+  empty array removes the block and its blank separator, anything else →
+  `InvalidDataException`),
   `ChordTransposer` (EN/IT roots, accidentals, suffix, slash bass;
   `ChordNaming` + `FormatDisplay` re-label roots/bass as written, English
   C D E or Italian Do Re Mi after a single transpose — qualities verbatim,
@@ -848,6 +856,13 @@ Layout under `src/ChordDesk.App/Native/` (pure MAUI controls, no Razor):
   lookup → `MetadataLookupView` task, in-place `NativeSheetPreview`
   column fed by live reader view settings + a Simplify checkbox bound to
   the shared `SongReaderViewState.Simplify` flag — never a dirty edit, and
+  a `StrumPatternEditor` overlay panel (Block → Strumming pattern…)
+  replacing `_work` at the outer grid's row 1 while toolbar/footer hide —
+  tappable beat/offbeat cells cycling Rest→Down→Up→Mute, a 2–8 beat
+  picker preserving prefix cells, `ChordProStrumPattern.Read` gating an
+  unsupported labelled block to a source-only note, writes only through
+  `ApplyBodyEdit` after the panel closes, Back consumed by
+  `OnBackRequested` before the task — and
   a Song-details Audio section with Original/Recorded slots: bounded
   FilePicker MP3 reads validated then renamed to generated `audio-<id>`
   leaves, pending payloads merged into both save paths' attachments
@@ -874,7 +889,14 @@ Layout under `src/ChordDesk.App/Native/` (pure MAUI controls, no Razor):
 - `Sheets/ReaderEngine` — the production `Native/Sheets/reader.js` embedded
   as the `ChordDesk.Reader.js` assembly resource, plus the locked-down reader
   document (CSP denies every remote scheme; sheet markup comes from the
-  shared `PrintHtmlBuilder.RenderSheet` emitter). Engine↔host calls pass
+  shared `PrintHtmlBuilder.RenderSheet` emitter — a `Word` `s`/`S`
+  immediately after the first bar marks a strum row: the marker is
+  omitted, the row gets `sheet-strum`, lowercase `s` drops the
+  `sheet-grid-bar` spans while measure geometry stays, barred strum
+  pseudo-chords emit `sheet-strum-mark` glyph+label spans checked *before*
+  `IsChordToken` (never triggers, never transposed — real chords in the
+  row still are) and `~` becomes a subdivision spacer instead of a
+  literal). Engine↔host calls pass
   through `https://chorddesk.invalid/…` sentinel navigations that the
   WebView's `Navigating` handler cancels — nothing else is allowed to
   navigate (only `about:`/`data:` for the local document).
