@@ -1341,4 +1341,71 @@ public class FolderLibraryExchangeTests
             TryDelete(parent);
         }
     }
+
+    // ---- line endings / BOM ----------------------------------------------
+
+    [Fact]
+    public async Task Same_chart_with_only_bom_or_line_ending_differences_is_no_conflict()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            // local: LF without BOM; remote: the same chart re-saved by a
+            // foreign editor as BOM + CRLF. Identical decoded text → no
+            // entry at all, and neither copy's bytes are rewritten for it.
+            var lf = SongSource(songId, "Line Endings", "[Am]lyrics\nmore words\n");
+            var lfBytes = Utf8NoBom.GetBytes(lf);
+            var crlfBytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true)
+                .GetBytes(lf.Replace("\n", "\r\n"));
+            var localPath = Path.Combine(lib.Repo.SongsPath, $"{songId:D}.cho");
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            var remotePath = Path.Combine(RemoteSongs(dest), $"{songId:D}.cho");
+            File.WriteAllBytes(localPath, lfBytes);
+            File.WriteAllBytes(remotePath, crlfBytes);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Empty(preview.Entries);
+            Assert.Equal(lfBytes, File.ReadAllBytes(localPath));
+            Assert.Equal(crlfBytes, File.ReadAllBytes(remotePath));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Theory]
+    [InlineData("[Am]local lyric\n", "[Am]remote lyric\n")] // a lyric change
+    [InlineData("[Am]lyrics\n", "[Em]lyrics\n")]            // a chord change
+    public async Task A_real_difference_still_conflicts_across_line_ending_styles(
+        string localBody, string remoteBody)
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            var local = SongSource(songId, "Same", localBody);
+            var remote = SongSource(songId, "Same", remoteBody);
+            var localPath = Path.Combine(lib.Repo.SongsPath, $"{songId:D}.cho");
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            var remotePath = Path.Combine(RemoteSongs(dest), $"{songId:D}.cho");
+            // LF local vs BOM+CRLF remote — the REAL text difference must
+            // survive the line-ending equivalence
+            File.WriteAllText(localPath, local, Utf8NoBom);
+            File.WriteAllBytes(remotePath,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: true)
+                    .GetBytes(remote.Replace("\n", "\r\n")));
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var entry = Assert.Single(preview.Entries);
+            Assert.Equal(FolderExchangeDirection.Conflict, entry.Direction);
+            Assert.Equal(songId, entry.ItemId);
+
+            Assert.Equal(0, await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview));
+            Assert.Equal(local, File.ReadAllText(localPath));
+        }
+        finally { TryDelete(parent); }
+    }
 }

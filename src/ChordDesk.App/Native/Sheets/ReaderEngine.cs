@@ -59,7 +59,9 @@ internal static class ReaderEngine
         bool continuous,
         bool dark = false,
         string? subtitle = null,
-        bool simplify = false)
+        bool simplify = false,
+        string? tone = null,
+        int? capo = null)
     {
         var sb = new StringBuilder(Script.Length + 8192);
         sb.Append(dark
@@ -80,7 +82,8 @@ internal static class ReaderEngine
             // scroll container doubles as the .measure-free flow copy
             sb.Append("<div class=\"sheet-scroll\" style=\"--fsize:").Append(fsize).Append("\">");
             PrintHtmlBuilder.RenderSheet(sb, chart, title, artist, metaLine,
-                transpose, preferFlats, naming, interactive: true, subtitle: subtitle, simplify: simplify);
+                transpose, preferFlats, naming, interactive: true, subtitle: subtitle, simplify: simplify,
+                tone: tone, capo: capo);
             sb.Append("</div>");
         }
         else
@@ -91,7 +94,8 @@ internal static class ReaderEngine
               .Append("<div class=\"pages\"></div>")
               .Append("<div class=\"measure\">");
             PrintHtmlBuilder.RenderSheet(sb, chart, title, artist, metaLine,
-                transpose, preferFlats, naming, interactive: true, subtitle: subtitle, simplify: simplify);
+                transpose, preferFlats, naming, interactive: true, subtitle: subtitle, simplify: simplify,
+                tone: tone, capo: capo);
             sb.Append("</div></div>");
         }
 
@@ -173,6 +177,7 @@ internal static class ReaderEngine
         .measure {
             position: absolute; left: -10000px; top: 0; visibility: hidden;
             padding: 1.25rem 1.5rem; font-size: calc(1rem * var(--fsize, 1));
+            border: 1px solid transparent; /* same geometry as .sheet-page */
         }
         .sheet-scroll {
             position: absolute; inset: 0; overflow-y: auto;
@@ -188,7 +193,8 @@ internal static class ReaderEngine
         .sheet-section { margin-bottom: 1.1em; }
         .section-title {
             margin: 0 0 0.4em; font-size: 0.95em; text-transform: uppercase;
-            letter-spacing: 0.06em; color: var(--reader-accent); break-after: avoid;
+            letter-spacing: 0.04em; color: var(--reader-muted); break-after: avoid;
+            border-bottom: 1px solid var(--reader-border); padding-bottom: 0.15em;
         }
         .sheet-line { min-height: 1em; white-space: pre-wrap; }
         .sheet-line.spacer { min-height: 0.9em; }

@@ -382,10 +382,12 @@ internal sealed class NativeReaderView : ContentView
         var doc = _song!.Document;
         return ReaderEngine.BuildHtml(
             _chart, doc.Metadata.Title, doc.Metadata.Artist,
-            PrintHtmlBuilder.MetaLine(doc.Metadata, EffectiveCapo, _transpose),
+            PrintHtmlBuilder.MetaLine(doc.Metadata, EffectiveCapo, _transpose,
+                includePlayingDetails: false),
             _transpose, _preferFlats, _naming,
             _fontScale, _preferredPages, _continuous,
-            dark: CurrentDark, subtitle: doc.Metadata.Subtitle, simplify: _simplify);
+            dark: CurrentDark, subtitle: doc.Metadata.Subtitle, simplify: _simplify,
+            tone: doc.Metadata.Key, capo: EffectiveCapo);
     }
 
     private static bool CurrentDark => Application.Current?.RequestedTheme == AppTheme.Dark;

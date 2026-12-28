@@ -252,6 +252,7 @@ internal sealed class FolderExchangeView : ContentView
     private void RenderPlan(IFolderExchangePreview plan)
     {
         _entries.Children.Clear();
+        var markers = new List<string>();
         foreach (var entry in plan.Entries)
         {
             var kind = entry.Direction switch
@@ -266,6 +267,12 @@ internal sealed class FolderExchangeView : ContentView
             };
             var text = $"{kind} — {entry.Name}"
                 + (entry.Warning is { } warning ? $" ({warning})" : "");
+            if (entry.Direction is FolderExchangeDirection.RecordDeletionOnSharedFolder
+                or FolderExchangeDirection.RecordDeletionOnDevice)
+            {
+                markers.Add(text); // bookkeeping only — grouped at the bottom
+                continue;
+            }
             _entries.Children.Add(new Label
             {
                 Text = text,
@@ -276,6 +283,7 @@ internal sealed class FolderExchangeView : ContentView
                     : FontAttributes.None,
             });
         }
+        DeletionRecordPreview.Append(_entries, markers);
     }
 
     private async Task ApplyAsync(CancellationToken cancellationToken)

@@ -177,11 +177,29 @@ window.chordDesk = (function () {
             }
         }
 
+        // measure each block once: its real box height AND the visual gap
+        // to its predecessor — the margins between header, section title
+        // and lines are layout, not part of any element's box
+        let prevRect = null;
+        for (const b of blocks) {
+            const rect = b.el.getBoundingClientRect();
+            b.height = rect.height;
+            b.gap = prevRect ? Math.max(0, rect.top - prevRect.bottom) : 0;
+            prevRect = rect;
+        }
+
         const style = getComputedStyle(measure);
         const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-        const usable = Math.max(80, vh - hostPadY - padY - 8);
+        const borderY = parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+        // a page clone fills the host's content box; a block fits when its
+        // box plus the margin gap above it fit inside the clone's own
+        // content box (padding + border + a pixel of float safety)
+        const usable = Math.max(1,
+            host.getBoundingClientRect().height - hostPadY - padY - borderY - 1);
 
-        // greedy pack with keep-with-next; over-tall lines split by unit rows
+        // greedy pack with keep-with-next; over-tall lines split by unit
+        // rows. A block landing on a fresh page drops the gap that
+        // belonged to the page before it.
         const packed = [];
         let cur = [];
         let curHeight = 0;
@@ -189,24 +207,31 @@ window.chordDesk = (function () {
 
         for (let i = 0; i < blocks.length; i++) {
             const b = blocks[i];
-            const h = Math.ceil(b.el.offsetHeight) || 0;
+            const gap = cur.length ? b.gap : 0;
             const keepExtra = b.keepNext && i + 1 < blocks.length
-                ? Math.ceil(blocks[i + 1].el.offsetHeight) : 0;
+                ? blocks[i + 1].gap + blocks[i + 1].height : 0;
 
-            if (curHeight + h + keepExtra > usable && cur.length) flush();
+            if (curHeight + gap + b.height + keepExtra > usable && cur.length) flush();
 
-            if (h > usable && b.el.classList.contains('sheet-line')) {
-                // split a line taller than a page into unit-row fragments
+            if (b.height > usable && b.el.classList.contains('sheet-line')) {
+                // split a line taller than a page into unit-row fragments;
+                // the source margin only rides the fragment that shares a
+                // page with earlier blocks — never across the break
+                let fragGap = b.gap;
                 for (const frag of splitLine(b.el, usable)) {
-                    if (curHeight + frag.height > usable && cur.length) flush();
+                    const g = cur.length ? fragGap : 0;
+                    if (curHeight + g + frag.height > usable && cur.length) flush();
+                    const g2 = cur.length ? fragGap : 0;
                     cur.push({ el: frag.el, section: b.section });
-                    curHeight += frag.height;
+                    curHeight += g2 + frag.height;
+                    fragGap = 0;
                 }
                 continue;
             }
 
+            const g = cur.length ? b.gap : 0;
             cur.push(b);
-            curHeight += h;
+            curHeight += g + b.height;
         }
         flush();
 
@@ -242,7 +267,7 @@ window.chordDesk = (function () {
 
         for (const unit of Array.from(lineEl.children)) {
             probe.appendChild(unit.cloneNode(true));
-            if (Math.ceil(probe.offsetHeight) > capacity && part.childElementCount > 0) {
+            if (probe.getBoundingClientRect().height > capacity && part.childElementCount > 0) {
                 // the part without this unit is full — close it and restart
                 // the probe with only the overflowing unit
                 fragments.push({ el: part, height: measurePart(part, sheet) });
@@ -258,25 +283,30 @@ window.chordDesk = (function () {
         probe.remove();
         return fragments.length
             ? fragments
-            : [{ el: lineEl.cloneNode(true), height: Math.ceil(lineEl.offsetHeight) }];
+            : [{ el: lineEl.cloneNode(true), height: lineEl.getBoundingClientRect().height }];
     }
 
     function measurePart(el, sheet) {
         sheet.appendChild(el);
-        const h = Math.ceil(el.offsetHeight);
+        const h = el.getBoundingClientRect().height;
         el.remove();
         return h;
     }
 
     function rebuildPages(packed, slot) {
-        // page clones live in .pages — a host Blazor renders empty so the
-        // JS-built DOM is never touched by the renderer
+        // page clones live in .pages — a host the app renders empty so the
+        // JS-built DOM is never touched by the renderer. Every page gets
+        // its own bare .sheet ancestor: descendant rules (line-height,
+        // serif headings) must measure identically to the hidden source.
         const host = viewport.querySelector('.pages');
+        const sheetProto = measureEl().querySelector('.sheet');
         host.textContent = '';
         pages = packed.map((blocks) => {
             const page = document.createElement('div');
             page.className = 'sheet-page';
             page.style.width = slot + 'px';
+            const content = sheetProto.cloneNode(false);
+            page.appendChild(content);
             const bids = [];
             let sectionWrap = null, sectionId = '';
             for (const b of blocks) {
@@ -286,13 +316,13 @@ window.chordDesk = (function () {
                     const sid = srcSection.getAttribute('data-bid') || 's';
                     if (!sectionWrap || sectionId !== sid) {
                         sectionWrap = srcSection.cloneNode(false);
-                        page.appendChild(sectionWrap);
+                        content.appendChild(sectionWrap);
                         sectionId = sid;
                     }
                     sectionWrap.appendChild(b.el.cloneNode(true));
                 } else {
                     sectionWrap = null;
-                    page.appendChild(b.el.cloneNode(true));
+                    content.appendChild(b.el.cloneNode(true));
                 }
                 bids.push(bid);
             }

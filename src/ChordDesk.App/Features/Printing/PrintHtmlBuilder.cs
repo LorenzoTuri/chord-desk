@@ -34,10 +34,11 @@ public static class PrintHtmlBuilder
 
         RenderSheet(
             sb, chart, document.Metadata.Title, document.Metadata.Artist,
-            MetaLine(document.Metadata, capo, transpose),
+            MetaLine(document.Metadata, capo, transpose, includePlayingDetails: false),
             transpose, request.PreferFlats, ChordNaming.Original,
             interactive: false, extraClass: " print",
-            subtitle: document.Metadata.Subtitle, simplify: simplify);
+            subtitle: document.Metadata.Subtitle, simplify: simplify,
+            tone: document.Metadata.Key, capo: capo ?? 0);
 
         sb.Append("</body></html>");
         return sb.ToString();
@@ -64,11 +65,17 @@ public static class PrintHtmlBuilder
         bool interactive,
         string? extraClass = null,
         string? subtitle = null,
-        bool simplify = false)
+        bool simplify = false,
+        string? tone = null,
+        int? capo = null)
     {
         sb.Append("<div class=\"sheet").Append(extraClass).Append("\">");
 
-        if (title is not null || artist is not null || subtitle is not null || metaLine is not null)
+        // bold Tone/Capo badges — the chart's own written values, styled
+        // apart from the quieter tempo/tuning meta line
+        var hasPlayingDetails = !string.IsNullOrWhiteSpace(tone) || capo is not null;
+        if (title is not null || artist is not null || subtitle is not null
+            || metaLine is not null || hasPlayingDetails)
         {
             sb.Append("<header class=\"sheet-header\" data-bid=\"hdr\">");
             if (title is not null)
@@ -77,6 +84,17 @@ public static class PrintHtmlBuilder
                 sb.Append("<p class=\"sheet-artist\">").Append(Enc(artist)).Append("</p>");
             if (subtitle is not null)
                 sb.Append("<p class=\"sheet-subtitle\">").Append(Enc(subtitle)).Append("</p>");
+            if (hasPlayingDetails)
+            {
+                sb.Append("<div class=\"sheet-playing-details\">");
+                if (!string.IsNullOrWhiteSpace(tone))
+                    sb.Append("<strong class=\"sheet-playing-detail\">Tone ")
+                      .Append(Enc(tone.Trim())).Append("</strong>");
+                if (capo is { } capoValue)
+                    sb.Append("<strong class=\"sheet-playing-detail\">Capo ")
+                      .Append(capoValue.ToString(CultureInfo.InvariantCulture)).Append("</strong>");
+                sb.Append("</div>");
+            }
             if (metaLine is not null)
                 sb.Append("<p class=\"sheet-meta\">").Append(Enc(metaLine)).Append("</p>");
             sb.Append("</header>");
@@ -168,13 +186,17 @@ public static class PrintHtmlBuilder
         sb.Append("</div>");
     }
 
-    /// <summary>Human-readable playing metadata line (key · capo · tempo · duration · tuning).</summary>
-    public static string? MetaLine(SongMetadata meta, int? capo, int transpose)
+    /// <summary>Human-readable playing metadata line (key · capo · tempo · duration · tuning).
+    /// <paramref name="includePlayingDetails"/> drops the key/capo pair — HTML
+    /// headers show them as <c>sheet-playing-details</c> badges instead, so
+    /// only the plain-text callers keep them in the line.</summary>
+    public static string? MetaLine(SongMetadata meta, int? capo, int transpose,
+        bool includePlayingDetails = true)
     {
         var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(meta.Key))
+        if (includePlayingDetails && !string.IsNullOrWhiteSpace(meta.Key))
             parts.Add($"key {meta.Key}");
-        if (capo is not null)
+        if (includePlayingDetails && capo is not null)
             parts.Add($"capo {capo}");
         if (!string.IsNullOrWhiteSpace(meta.Tempo))
             parts.Add($"tempo {meta.Tempo}");
@@ -245,6 +267,16 @@ public static class PrintHtmlBuilder
         }
         var showBars = strumMarker < 0 || segs[strumMarker].Text == "S";
 
+        // a bar-free lowercase row in the strict one-stroke-per-cell
+        // grammar gets numbered beats + under-brackets; anything richer —
+        // uppercase S bars, chords, repeats, margin text — falls through
+        // to the generic row unchanged
+        if (strumMarker >= 0 && !showBars && TryParseCountedStrum(literal) is { } counted)
+        {
+            RenderCountedStrum(sb, id, counted);
+            return;
+        }
+
         sb.Append("<div class=\"sheet-line sheet-grid sheet-notation");
         if (strumMarker >= 0)
             sb.Append(" sheet-strum");
@@ -298,10 +330,7 @@ public static class PrintHtmlBuilder
                 // a strum pseudo-chord: glyph with the spelled-out
                 // description for assistive tech and hover — never a
                 // chord trigger, never transposed or simplified
-                sb.Append("<span class=\"sheet-strum-mark\" role=\"img\" aria-label=\"")
-                  .Append(Enc(mark.Description)).Append("\" title=\"")
-                  .Append(Enc(mark.Description)).Append("\">")
-                  .Append(Enc(mark.Glyph)).Append("</span>");
+                AppendStrumMark(sb, mark);
             }
             else if (barred && ChordTransposer.IsChordToken(seg.Text))
             {
@@ -330,6 +359,141 @@ public static class PrintHtmlBuilder
         if (measureOpen)
             sb.Append("</span>");
         sb.Append("</span></div>");
+    }
+
+    /// <summary>One counted-strum beat: <c>null</c> slots are silent —
+    /// <see cref="CountedStrumCell.IsRest"/> marks a <c>.</c> rest cell.</summary>
+    private sealed record CountedStrumCell(
+        bool IsRest,
+        (string Glyph, string Description)? On,
+        (string Glyph, string Description)? Off);
+
+    /// <summary>
+    /// The strict counted-strum grammar — used only for a lowercase
+    /// <c>s</c> row: trimmed source must start <c>|s </c> and end on a
+    /// plain bar, each <c>|</c>-separated measure holds whitespace-split
+    /// beat cells of <c>.</c>, a stroke, <c>~stroke</c> or
+    /// <c>stroke~stroke</c>. Empty measures or unknown cells return
+    /// <c>null</c> and the row keeps the generic rendering.
+    /// </summary>
+    private static List<List<CountedStrumCell>>? TryParseCountedStrum(string literal)
+    {
+        var text = literal.Trim();
+        if (!text.StartsWith("|s", StringComparison.Ordinal) || text.Length < 4
+            || !char.IsWhiteSpace(text[2]) || text[^1] != '|')
+            return null;
+        var measures = new List<List<CountedStrumCell>>();
+        foreach (var part in text[2..^1].Split('|'))
+        {
+            var cells = part.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (cells.Length == 0)
+                return null; // an empty measure is outside the grammar
+            var measure = new List<CountedStrumCell>(cells.Length);
+            foreach (var cell in cells)
+            {
+                if (!TryParseStrumCell(cell, out var parsed) || parsed is null)
+                    return null;
+                measure.Add(parsed);
+            }
+            measures.Add(measure);
+        }
+        return measures.Count == 0 ? null : measures;
+    }
+
+    /// <summary>One beat cell: <c>.</c> rest, <c>stroke</c>,
+    /// <c>~stroke</c> (silent downbeat) or <c>stroke~stroke</c>.</summary>
+    private static bool TryParseStrumCell(string cell, out CountedStrumCell? result)
+    {
+        result = null;
+        if (cell == ".")
+        {
+            result = new CountedStrumCell(true, null, null);
+            return true;
+        }
+        var tilde = cell.IndexOf('~');
+        if (tilde < 0)
+        {
+            if (TryGetStrumMark(cell) is { } single)
+                result = new CountedStrumCell(false, single, null);
+            return result is not null;
+        }
+        var on = cell[..tilde];
+        var off = cell[(tilde + 1)..];
+        if (off.Length == 0 || off.Contains('~')
+            || TryGetStrumMark(off) is not { } offMark)
+            return false;
+        if (on.Length == 0)
+        {
+            result = new CountedStrumCell(false, null, offMark);
+            return true;
+        }
+        if (TryGetStrumMark(on) is { } onMark)
+        {
+            result = new CountedStrumCell(false, onMark, offMark);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Renders a counted strum row: each beat is a two-slot
+    /// grid (down stroke + offbeat) with its <c>n</c>/<c>&amp;</c>
+    /// labels and an under-bracket; counts restart at every
+    /// <c>sheet-strum-measure</c> separator.</summary>
+    private static void RenderCountedStrum(
+        StringBuilder sb, string id, IReadOnlyList<List<CountedStrumCell>> measures)
+    {
+        sb.Append("<div class=\"sheet-line sheet-grid sheet-notation sheet-strum\" data-bid=\"")
+          .Append(Enc(id)).Append("\"><span class=\"sheet-grid-line\">");
+        foreach (var measure in measures)
+        {
+            sb.Append("<span class=\"sheet-grid-measure sheet-strum-measure\">");
+            var beat = 0;
+            foreach (var cell in measure)
+            {
+                beat++;
+                sb.Append("<span class=\"sheet-strum-beat\">");
+                if (cell.IsRest)
+                {
+                    // a dim dot on the downbeat reads as a silent rest
+                    // without faking a stroke mark
+                    sb.Append("<span class=\"sheet-strum-slot\"><span class=\"sheet-strum-dot\" aria-hidden=\"true\">\u00b7</span></span>");
+                    sb.Append("<span class=\"sheet-strum-slot\"><span class=\"sheet-strum-tie\" aria-hidden=\"true\"></span></span>");
+                }
+                else
+                {
+                    AppendStrumSlot(sb, cell.On);
+                    AppendStrumSlot(sb, cell.Off);
+                }
+                sb.Append("<span class=\"sheet-strum-count\">").Append(beat)
+                  .Append("</span><span class=\"sheet-strum-count\">&amp;</span></span>");
+            }
+            sb.Append("</span>");
+        }
+        sb.Append("</span></div>");
+    }
+
+    /// <summary>One stroke slot inside a counted beat — an empty slot
+    /// keeps its width as an inert spacer so glyphs still align under
+    /// the <c>&amp;</c> count.</summary>
+    private static void AppendStrumSlot(
+        StringBuilder sb, (string Glyph, string Description)? mark)
+    {
+        sb.Append("<span class=\"sheet-strum-slot\">");
+        if (mark is { } m)
+            AppendStrumMark(sb, m);
+        else
+            sb.Append("<span class=\"sheet-strum-tie\" aria-hidden=\"true\"></span>");
+        sb.Append("</span>");
+    }
+
+    /// <summary>The shared strum glyph span — labelled for assistive
+    /// tech and hover, never a chord trigger.</summary>
+    private static void AppendStrumMark(StringBuilder sb, (string Glyph, string Description) mark)
+    {
+        sb.Append("<span class=\"sheet-strum-mark\" role=\"img\" aria-label=\"")
+          .Append(Enc(mark.Description)).Append("\" title=\"")
+          .Append(Enc(mark.Description)).Append("\">")
+          .Append(Enc(mark.Glyph)).Append("</span>");
     }
 
     /// <summary>A barred strum token → its glyph and spelled-out meaning —
@@ -463,12 +627,40 @@ public static class PrintHtmlBuilder
         }
         .sheet-strum-tie { display: inline-block; width: 0.55em; }
         .sheet-strum .sheet-grid-fill { opacity: 0.55; }
+        /* counted strum rows: two stroke slots over their n/& labels,
+           the under-bracket groups each beat, measures keep a thin
+           separator like drawn bars */
+        .sheet-strum-measure { display: inline-flex; gap: 0.35em; vertical-align: top; }
+        .sheet-strum-measure + .sheet-strum-measure {
+            margin-inline-start: 0.45em; padding-inline-start: 0.45em;
+            border-inline-start: 1px solid;
+        }
+        .sheet-strum-beat {
+            display: inline-grid; grid-template-columns: repeat(2, minmax(1.2em, auto));
+            text-align: center;
+        }
+        .sheet-strum-beat::after {
+            content: ''; grid-column: 1 / -1; border: solid currentColor;
+            border-width: 0 1px 1px; height: 0.25em; margin-inline: 0.1em; opacity: 0.55;
+        }
+        .sheet-strum-slot { display: inline-block; min-width: 1.2em; text-align: center; }
+        .sheet-strum-count { font-size: 0.72em; opacity: 0.75; line-height: 1.1; }
+        .sheet-strum-dot { opacity: 0.5; }
+        /* bold Tone/Capo badges under the subtitle — accent ink on every
+           surface, falling back to the action blue outside the reader */
+        .sheet-playing-details {
+            display: flex; flex-wrap: wrap; gap: 0.3em 0.85em;
+            margin: 0.2em 0; font-size: 0.9em;
+            color: var(--reader-accent, {{AppPalette.ActionTextLight}});
+        }
+        .sheet-playing-detail { font-weight: 700; }
         .sheet-image-caption { font-size: 0.85em; margin-top: 0.15em; }
         .sheet-line.comment-box .ly { border: 1px solid; border-radius: 3px; padding: 0.1em 0.45em; }
         .sheet-line.comment-highlight .ly { background: {{AppPalette.CommentHighlight}}; padding: 0.1em 0.3em; }
         .sheet-line.comment-plain, .sheet-line.comment-plain .ly { font-style: normal; }
         @media print {
             .sheet-grid, .sheet-grid .sheet-grid-line { white-space: normal; overflow: visible; }
+            .sheet-strum-measure { break-inside: avoid; }
             .sheet-tab { font-size: 0.8em; overflow: visible; }
         }
         """;
@@ -487,7 +679,8 @@ public static class PrintHtmlBuilder
         .sheet-meta { margin: 0.15rem 0 0.7rem; font-size: 0.85rem; color: {{AppPalette.PrintFaint}}; }
         .sheet-section { margin-bottom: 0.55rem; }
         .section-title { font-family: Georgia, serif; font-size: 0.95rem; margin: 0.35rem 0 0.1rem;
-                         break-after: avoid; }
+                         color: {{AppPalette.PrintFaint}}; border-bottom: 1px solid {{AppPalette.ReaderBorderLight}};
+                         padding-bottom: 0.15em; break-after: avoid; }
         .sheet-line { display: flex; flex-wrap: wrap; align-items: baseline;
                       break-inside: avoid; }
         .sheet-line.spacer { height: 0.7em; }
@@ -507,6 +700,8 @@ public static class PrintHtmlBuilder
         @media screen {
             html, body { color-scheme: dark; background: {{AppPalette.PaperDark}}; color: {{AppPalette.InkDark}}; }
             .sheet-artist, .sheet-meta { color: {{AppPalette.MutedDark}}; }
+            .section-title { color: {{AppPalette.MutedDark}}; border-bottom-color: {{AppPalette.ReaderBorderDark}}; }
+            .sheet-playing-details { color: {{AppPalette.AccentDark}}; }
             .ch { color: {{AppPalette.AccentDark}}; }
         }
         """;

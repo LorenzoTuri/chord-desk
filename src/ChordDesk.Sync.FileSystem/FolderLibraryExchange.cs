@@ -1444,13 +1444,34 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
     /// conflict; the real files — chart/setlist bytes and PNGs — still
     /// compare exactly, and a stamped-with-properties or opaque sidecar
     /// stays a plain bytewise compare. There is no last-write-wins: dates
-    /// are display-only.</summary>
+    /// are display-only. Songs get one more equivalence: a chart edited
+    /// by another editor may carry a UTF-8 BOM or CR/CRLF line endings —
+    /// when both primaries (always the last file entry) share the same
+    /// relative path and decode to identical LF-normalized text, the
+    /// remaining files still compare bytewise. Setlists, attachments and
+    /// real sidecars never take this branch, and no file bytes are
+    /// rewritten for it.</summary>
     private static bool SameItemBytes(Item a, Item b)
     {
         if (Signature(a).SequenceEqual(Signature(b)))
             return true;
-        return SignatureWithout(a, HousekeepingSidecarPath(a))
-            .SequenceEqual(SignatureWithout(b, HousekeepingSidecarPath(b)));
+        if (SignatureWithout(a, HousekeepingSidecarPath(a))
+            .SequenceEqual(SignatureWithout(b, HousekeepingSidecarPath(b))))
+            return true;
+        var left = a.Files[^1];
+        var right = b.Files[^1];
+        if (a.Kind != SyncItemKind.Song || b.Kind != SyncItemKind.Song
+            || !string.Equals(left.Relative, right.Relative, StringComparison.Ordinal))
+            return false;
+        if (!string.Equals(
+                FileLibraryRepository.DecodeUtf8(left.Bytes)
+                    .Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n'),
+                FileLibraryRepository.DecodeUtf8(right.Bytes)
+                    .Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n'),
+                StringComparison.Ordinal))
+            return false;
+        return SignatureWithout(a, HousekeepingSidecarPath(a), left.Relative)
+            .SequenceEqual(SignatureWithout(b, HousekeepingSidecarPath(b), right.Relative));
     }
 
     /// <summary>The canonical sidecar path for <paramref name="item"/> when
@@ -1547,8 +1568,10 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         return null;
     }
 
-    private static string[] SignatureWithout(Item item, string? relative) =>
-        item.Files.Where(f => relative is null || !string.Equals(f.Relative, relative, StringComparison.OrdinalIgnoreCase))
+    private static string[] SignatureWithout(Item item, string? relative, string? alsoRelative = null) =>
+        item.Files.Where(f =>
+                (relative is null || !string.Equals(f.Relative, relative, StringComparison.OrdinalIgnoreCase))
+                && (alsoRelative is null || !string.Equals(f.Relative, alsoRelative, StringComparison.OrdinalIgnoreCase)))
             .Select(f => f.Relative + "=" + f.Hash).OrderBy(s => s, StringComparer.Ordinal).ToArray();
 
     private static string[] Signature(Item item) =>

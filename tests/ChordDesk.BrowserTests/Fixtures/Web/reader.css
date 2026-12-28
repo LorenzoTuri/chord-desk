@@ -1,7 +1,7 @@
 /* ChordDesk reader + sheet styles — light, readable chart framed by the dark
    action row. Also owns the print layout (dark ink on white paper, no chrome).
    JS DOM contract: reader.js reads .measure for the source sheet, fills
-   .pages with .sheet-page clones — keep .measure padding/font-size identical
+   .pages with .sheet-page clones — keep .measure padding/border/font-size identical
    to .sheet-page and never restyle the cloned children differently. */
 
 .reader-root {
@@ -218,6 +218,7 @@
     visibility: hidden;
     padding: 1.25rem 1.5rem;
     font-size: calc(1rem * var(--fsize, 1));
+    border: 1px solid transparent; /* same geometry as .sheet-page */
 }
 
 /* --- continuous mode --- */
@@ -267,9 +268,25 @@
     margin: 0 0 0.4em;
     font-size: 0.95em;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--sheet-chord);
+    letter-spacing: 0.04em;
+    color: var(--sheet-muted);
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.15em;
     break-after: avoid;
+}
+
+/* bold Tone/Capo badges under the subtitle — mirrors NotationCss */
+.sheet-playing-details {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3em 0.85em;
+    margin: 0.2em 0;
+    font-size: 0.9em;
+    color: var(--sheet-chord);
+}
+
+.sheet-playing-detail {
+    font-weight: 700;
 }
 
 .sheet-line {

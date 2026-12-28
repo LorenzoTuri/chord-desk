@@ -1,13 +1,15 @@
-using Microsoft.Maui.Layouts;
+using ChordDesk.App.Features.Settings;
 using ChordDesk.Core.Library;
+using Microsoft.Maui.Controls.Shapes;
 
 namespace ChordDesk.App.Native.Library;
 
 /// <summary>
-/// Song list + filter bar: free-text search plus artist and tag pickers, fed
-/// through <see cref="LibrarySearch.Find"/>. The filter row wraps onto a
-/// second line when narrow (Android); on a wide desktop search stretches and
-/// the pickers sit beside it. Pickers carry explicit "All artists"/"All
+/// Song list + "Filters" sidebar card: free-text search plus artist, tag and
+/// sort pickers, fed through <see cref="LibrarySearch.Find"/>. At 640dp the
+/// card docks right of the list (~232dp); below that it stacks above it as
+/// a two-column strip — a pure layout transition, the same controls keep
+/// their values either way. Pickers carry explicit "All artists"/"All
 /// tags" sentinel entries at index 0 — a real artist or tag with that name
 /// is still selectable by value. Re-populated from the session snapshot;
 /// filters persist across refreshes.
@@ -16,14 +18,23 @@ internal sealed class LibraryBrowserView : ContentView
 {
     private const string AllArtists = "All artists";
     private const string AllTags = "All tags";
+    private const double WideLayout = 640;
+    private const double CardWidth = 232;
+
+    private static readonly GridLength CardColumnWide = new(CardWidth);
 
     private readonly NativeSongList _list;
     private readonly string? _rowAction;
-    private readonly SearchBar _search = new() { Placeholder = "Search title, artist, tag…" };
-    private readonly Picker _artist = new() { Title = "Artist", MinimumWidthRequest = 138 };
-    private readonly Picker _tag = new() { Title = "Tag", MinimumWidthRequest = 138 };
-    private readonly Picker _sort = new() { Title = "Sort songs", MinimumWidthRequest = 110 };
+    private readonly SearchBar _search = new() { Placeholder = "Search songs" };
+    private readonly Picker _artist = new() { Title = "Artist" };
+    private readonly Picker _tag = new() { Title = "Tag" };
+    private readonly Picker _sort = new() { Title = "Sort songs" };
     private readonly Label _count = new() { FontSize = 11, Opacity = 0.6, Margin = new Thickness(16, 4, 16, 6), VerticalOptions = LayoutOptions.Center };
+    private readonly Grid _filters;
+    private readonly ColumnDefinition _cardColumn = new(new GridLength(0));
+    private readonly Border _card;
+    private readonly Grid _main;
+    private bool _wide;
     private IReadOnlyList<ChordDesk.Core.Songs.SongSummary> _songs = Array.Empty<ChordDesk.Core.Songs.SongSummary>();
 
     /// <summary>Raised with the tapped song's id (forwarded from the list).</summary>
@@ -44,9 +55,9 @@ internal sealed class LibraryBrowserView : ContentView
         _artist.Title = null;
         _tag.Title = null;
         _sort.Title = null;
+#endif
         SemanticProperties.SetDescription(_artist, "Artist filter");
         SemanticProperties.SetDescription(_tag, "Tag filter");
-#endif
         SemanticProperties.SetDescription(_sort, "Sort songs");
         _sort.ItemsSource = new[] { "Title", "Artist" };
         _sort.SelectedIndex = 0;
@@ -69,12 +80,10 @@ internal sealed class LibraryBrowserView : ContentView
             SongOpened?.Invoke(id);
         };
 
-#if ANDROID
-        // two fixed rows on the phone: full-width search above two
-        // equal pickers — nothing wraps or clips at any width
-        var bar = new Grid
+        // the five filter controls never move — only their grid slots do,
+        // so typed search text and picker selections survive resizes
+        _filters = new Grid
         {
-            Padding = new Thickness(12, 8),
             RowSpacing = 8,
             ColumnSpacing = 8,
             ColumnDefinitions =
@@ -84,60 +93,102 @@ internal sealed class LibraryBrowserView : ContentView
             },
             RowDefinitions =
             {
-                new RowDefinition(GridLength.Auto),
-                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto), // title
+                new RowDefinition(GridLength.Auto), // search
+                new RowDefinition(GridLength.Auto), // artist + tag
+                new RowDefinition(GridLength.Auto), // sort (narrow)
+                new RowDefinition(GridLength.Auto), // sort (wide)
             },
         };
-        bar.Add(_search, 0, 0);
+        var title = new Label { Text = "Filters", FontSize = 13, FontAttributes = FontAttributes.Bold, Opacity = 0.75 };
+        _filters.Add(title, 0, 0);
+        Grid.SetColumnSpan(title, 2);
+        _filters.Add(_search, 0, 1);
         Grid.SetColumnSpan(_search, 2);
-        bar.Add(_artist, 0, 1);
-        bar.Add(_tag, 1, 1);
-#else
-        // wraps to extra rows on narrow widths — nothing clips
-        var bar = new FlexLayout
-        {
-            Direction = FlexDirection.Row,
-            Wrap = FlexWrap.Wrap,
-            Padding = new Thickness(14, 12),
-            AlignItems = FlexAlignItems.Center,
-        };
-        _search.Margin = new Thickness(0, 0, 8, 6);
-        _artist.Margin = new Thickness(0, 0, 8, 6);
-        _tag.Margin = new Thickness(0, 0, 0, 6);
-        FlexLayout.SetGrow(_search, 1f);
-        FlexLayout.SetBasis(_search, new FlexBasis(240, isRelative: false));
-        bar.Children.Add(_search);
-        bar.Children.Add(_artist);
-        bar.Children.Add(_tag);
-#endif
+        _filters.Add(_artist);
+        _filters.Add(_tag);
+        _filters.Add(_sort);
 
-        var grid = new Grid
+        // Options-style card — same rest/border palette as the import page
+        _card = new Border
+        {
+            StrokeShape = new RoundRectangle { CornerRadius = 8 },
+            StrokeThickness = 1,
+            Padding = new Thickness(10),
+            Margin = new Thickness(10, 6, 10, 4),
+            VerticalOptions = LayoutOptions.Start,
+            Content = _filters,
+        };
+        _card.SetAppThemeColor(VisualElement.BackgroundColorProperty,
+            Color.FromArgb(AppPalette.ListRestLight), Color.FromArgb(AppPalette.ListRestDark));
+        _card.SetAppTheme<Brush>(Border.StrokeProperty,
+            new SolidColorBrush(Color.FromArgb(AppPalette.BorderLight)),
+            new SolidColorBrush(Color.FromArgb(AppPalette.ListBorderDark)));
+
+        // count above the list, list filling what remains
+        _main = new Grid
         {
             RowDefinitions =
             {
                 new RowDefinition(GridLength.Auto),
-                new RowDefinition(GridLength.Auto),
                 new RowDefinition(GridLength.Star),
             },
         };
-        // sort order sits beside the count — a quiet secondary control,
-        // not a fourth filter competing with artist/tag
-        var countRow = new Grid
+        _main.Add(_count, 0, 0);
+        _main.Add(_list, 0, 1);
+
+        var grid = new Grid
         {
             ColumnDefinitions =
             {
                 new ColumnDefinition(GridLength.Star),
-                new ColumnDefinition(GridLength.Auto),
+                _cardColumn,
+            },
+            RowDefinitions =
+            {
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Star),
             },
         };
-        countRow.Add(_count, 0, 0);
-        _sort.Margin = new Thickness(0, 0, 8, 0);
-        countRow.Add(_sort, 1, 0);
-
-        grid.Add(bar, 0, 0);
-        grid.Add(countRow, 0, 1);
-        grid.Add(_list, 0, 2);
+        grid.Add(_card);
+        grid.Add(_main);
+        ApplyFiltersLayout(wide: false); // compact defaults until measured
         Content = grid;
+    }
+
+    /// <summary>Threshold transition only: moves the card between the fixed
+    /// right column (wide) and a full-width row above the list (narrow), and
+    /// re-slots the five controls between a single stack and the two-column
+    /// strip. No controls are reparented or recreated.</summary>
+    private void ApplyFiltersLayout(bool wide)
+    {
+        _wide = wide;
+        _cardColumn.Width = wide ? CardColumnWide : new GridLength(0);
+
+        Grid.SetRow(_card, 0);
+        Grid.SetColumn(_card, wide ? 1 : 0);
+        Grid.SetColumnSpan(_card, wide ? 1 : 2);
+        Grid.SetRow(_main, wide ? 0 : 1);
+        Grid.SetRowSpan(_main, wide ? 2 : 1);
+        Grid.SetColumnSpan(_main, wide ? 1 : 2);
+
+        Grid.SetRow(_artist, 2);
+        Grid.SetColumn(_artist, 0);
+        Grid.SetColumnSpan(_artist, wide ? 2 : 1);
+        Grid.SetRow(_tag, wide ? 3 : 2);
+        Grid.SetColumn(_tag, wide ? 0 : 1);
+        Grid.SetColumnSpan(_tag, wide ? 2 : 1);
+        Grid.SetRow(_sort, wide ? 4 : 3);
+        Grid.SetColumn(_sort, 0);
+        Grid.SetColumnSpan(_sort, 2);
+    }
+
+    protected override void OnSizeAllocated(double width, double height)
+    {
+        base.OnSizeAllocated(width, height);
+        var wide = width >= WideLayout;
+        if (width >= 0 && wide != _wide)
+            ApplyFiltersLayout(wide);
     }
 
     /// <summary>New snapshot — re-applies the current filters.</summary>

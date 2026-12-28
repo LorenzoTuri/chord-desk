@@ -23,6 +23,21 @@ internal sealed class NativeListRow : Border
         BindableProperty.Create(nameof(Title), typeof(string), typeof(NativeListRow), string.Empty);
     public static readonly BindableProperty SubtitleProperty =
         BindableProperty.Create(nameof(Subtitle), typeof(string), typeof(NativeListRow), string.Empty);
+    /// <summary>Optional one-line metadata under the subtitle — collapsed
+    /// until supplied, so callers that never set it are unaffected.</summary>
+    public static readonly BindableProperty DetailsProperty =
+        BindableProperty.Create(nameof(Details), typeof(string), typeof(NativeListRow), string.Empty,
+            propertyChanged: (bindable, _, value) =>
+                ((NativeListRow)bindable)._details.IsVisible = !string.IsNullOrEmpty((string?)value));
+
+    private readonly Label _details = new()
+    {
+        FontSize = 11,
+        Opacity = 0.65,
+        IsVisible = false,
+        LineBreakMode = LineBreakMode.TailTruncation,
+        MaxLines = 1,
+    };
 
     public string Title
     {
@@ -34,6 +49,12 @@ internal sealed class NativeListRow : Border
     {
         get => (string)GetValue(SubtitleProperty);
         set => SetValue(SubtitleProperty, value);
+    }
+
+    public string Details
+    {
+        get => (string)GetValue(DetailsProperty);
+        set => SetValue(DetailsProperty, value);
     }
 
     public NativeListRow(IView? trailing = null)
@@ -50,8 +71,9 @@ internal sealed class NativeListRow : Border
         title.SetBinding(Label.TextProperty, new Binding(nameof(Title), source: this));
         var subtitle = new Label { FontSize = 12, Opacity = 0.65 };
         subtitle.SetBinding(Label.TextProperty, new Binding(nameof(Subtitle), source: this));
+        _details.SetBinding(Label.TextProperty, new Binding(nameof(Details), source: this));
 
-        var texts = new VerticalStackLayout { Spacing = 2, Children = { title, subtitle } };
+        var texts = new VerticalStackLayout { Spacing = 2, Children = { title, subtitle, _details } };
         var grid = new Grid
         {
             ColumnDefinitions =

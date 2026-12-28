@@ -1,3 +1,4 @@
+using System.Text;
 using ChordDesk.App.Features.Printing;
 using ChordDesk.App.Features.Sheets;
 using ChordDesk.App.Native.Sheets;
@@ -28,14 +29,16 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
     /// </summary>
     private async Task<IPage> OpenReaderAsync(SongDocument doc, int preferredPages, int width = 1400, int height = 800,
         IReadOnlyDictionary<string, byte[]>? images = null, int transpose = 0, bool continuous = false,
-        bool simplify = false)
+        bool simplify = false, double fontScale = 1.0, string? metaLine = null,
+        string? tone = null, int? capo = null)
     {
         var chart = SheetParser.ForDocument(doc, images);
         var html = ReaderEngine.BuildHtml(
-            chart, doc.Metadata.Title, doc.Metadata.Artist, null,
+            chart, doc.Metadata.Title, doc.Metadata.Artist, metaLine,
             transpose: transpose, preferFlats: false, ChordNaming.Original,
-            fontScale: 1.0, preferredPages, continuous: continuous,
-            subtitle: doc.Metadata.Subtitle, simplify: simplify);
+            fontScale: fontScale, preferredPages, continuous: continuous,
+            subtitle: doc.Metadata.Subtitle, simplify: simplify,
+            tone: tone, capo: capo);
         var page = await _fx.Browser.NewPageAsync(new BrowserNewPageOptions
         {
             ViewportSize = new ViewportSize { Width = width, Height = height },
@@ -736,6 +739,19 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
                 "JSON.stringify(Array.from(document.querySelectorAll('.sheet-strum .sheet-strum-mark'))"
                 + ".map(m => m.textContent))");
             Assert.Equal("[\"↓\",\"↑\",\"↓\",\"↑\"]", glyphs);  // `.` stays a dim filler
+            // the counted branch numbers every beat and brackets the pair
+            var counts = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-strum .sheet-strum-count'))"
+                + ".map(c => c.textContent))");
+            Assert.Equal("[\"1\",\"&\",\"2\",\"&\",\"3\",\"&\",\"4\",\"&\"]", counts);
+            // an offbeat-only stroke (~up) sits in the SECOND slot of its
+            // beat — the silent downbeat keeps the alignment, no mark
+            var upInOffbeatSlot = await page.EvaluateAsync<bool>(
+                "(() => { const slots = document.querySelectorAll("
+                + "'.sheet-strum .sheet-strum-beat')[2].querySelectorAll('.sheet-strum-slot');"
+                + "return slots[0].querySelector('.sheet-strum-mark') === null"
+                + " && slots[1].querySelector('.sheet-strum-mark')?.textContent === '↑'; })()");
+            Assert.True(upInOffbeatSlot);
             Assert.Equal(1, await page.EvaluateAsync<int>(
                 "document.querySelectorAll('.sheet-strum').length")); // one row, no page duplication
         }
@@ -743,6 +759,75 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
         {
             await page.CloseAsync();
         }
+    }
+
+    [Fact]
+    public async Task Counted_strum_counts_restart_each_measure_and_print()
+    {
+        var doc = Doc("Song", "Artist",
+            "{start_of_grid shape=\"2x2\" label=\"Strumming pattern\"}\n"
+            + "|s dn up | ~up dn |\n{end_of_grid}");
+        var page = await OpenReaderAsync(doc, preferredPages: 1, continuous: true);
+        try
+        {
+            var counts = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-strum .sheet-strum-count'))"
+                + ".map(c => c.textContent))");
+            Assert.Equal("[\"1\",\"&\",\"2\",\"&\",\"1\",\"&\",\"2\",\"&\"]",
+                counts); // the numbering restarts inside each measure
+            Assert.Equal(2, await page.EvaluateAsync<int>(
+                "document.querySelectorAll('.sheet-strum .sheet-strum-measure').length"));
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+        // the print sheet reuses the same counted markup
+        var snapshot = new SongSnapshot(doc, "song.cho", "rev1", new Dictionary<string, byte[]>());
+        var request = new PrintRequest(snapshot, Transpose: 0, CapoOverride: null,
+            PreferFlats: false, ReturnPath: null);
+        var print = PrintHtmlBuilder.Build(request, useReaderSettings: false);
+        Assert.Contains("sheet-strum-count", print);
+        Assert.Contains("&amp;", print);
+        Assert.Equal(2, print.Split("class=\"sheet-grid-measure sheet-strum-measure\"").Length - 1);
+    }
+
+    [Fact]
+    public async Task Playing_details_badges_render_bold_in_reader_and_print()
+    {
+        var doc = new SongDocument(Guid.NewGuid(), new SongMetadata
+        {
+            Title = "Song", Artist = "Artist",
+            Key = "<b>F#m</b>", Capo = 2, Tempo = "120",
+        }, "{section: Verse}\n[C]la", Array.Empty<string>());
+        var meta = PrintHtmlBuilder.MetaLine(doc.Metadata, 2, 0, includePlayingDetails: false);
+        var page = await OpenReaderAsync(doc, preferredPages: 1, continuous: true,
+            metaLine: meta, tone: doc.Metadata.Key, capo: 2);
+        try
+        {
+            var details = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-playing-detail'))"
+                + ".map(d => d.textContent))");
+            Assert.Equal("[\"Tone <b>F#m</b>\",\"Capo 2\"]", details);
+            // hostile text stays text — no markup is ever parsed back in
+            Assert.Equal(0, await page.EvaluateAsync<int>(
+                "document.querySelectorAll('.sheet-playing-details b, .sheet-playing-details script').length"));
+            // key/capo moved into the badges — the meta line is not duplicated
+            var metaText = await page.EvaluateAsync<string>(
+                "document.querySelector('.sheet-meta')?.textContent ?? ''");
+            Assert.Equal("tempo 120", metaText);
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+        var snapshot = new SongSnapshot(doc, "song.cho", "rev1", new Dictionary<string, byte[]>());
+        var request = new PrintRequest(snapshot, Transpose: 0, CapoOverride: null,
+            PreferFlats: false, ReturnPath: null);
+        var print = PrintHtmlBuilder.Build(request, useReaderSettings: false);
+        Assert.Contains("<strong class=\"sheet-playing-detail\">Tone &lt;b&gt;F#m&lt;/b&gt;</strong>", print);
+        Assert.Contains("<strong class=\"sheet-playing-detail\">Capo 2</strong>", print);
+        Assert.Contains("<p class=\"sheet-meta\">tempo 120</p>", print); // key/capo are not duplicated
     }
 
     [Fact]
@@ -824,6 +909,88 @@ public class NativeReaderHtmlTests : IClassFixture<BrowserFixture>
                 "JSON.stringify(Array.from(document.querySelectorAll('.sheet-grid .sheet-grid-token'))"
                 + ".map(t => t.textContent))");
             Assert.Equal("[\"u\"]", literals);
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+    }
+
+    /// <summary>
+    /// Packing must charge the real inter-block margins (header/section
+    /// gaps are layout, not part of any element box) and measure against
+    /// the page clone's true content box — a packed page can never push a
+    /// lyric's bottom past the clip edge.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 530, 505, 0.95)]
+    [InlineData(2, 1030, 490, 1.05)]
+    public async Task Packed_pages_never_clip_a_lyric_at_the_bottom(
+        int preferred, int width, int height, double fontScale)
+    {
+        var sb = new StringBuilder();
+        sb.Append("{start_of_grid shape=\"1x4\" label=\"Strumming pattern\"}\n")
+          .Append("|s dn . ~up dn~up |\n{end_of_grid}\n\n");
+        sb.Append("{section: Intro}\n");
+        for (var i = 0; i < 10; i++)
+            sb.Append("[MI]morning [SI]light on row ").Append(i).Append('\n');
+        sb.Append('\n').Append("{section: Verse one}\n");
+        for (var i = 0; i < 8; i++)
+            sb.Append("[MI]a longer lyric line that wraps across the page ")
+              .Append("with several words and a tail ").Append(i).Append('\n');
+        sb.Append("{section: Chorus}\n");
+        for (var i = 0; i < 9; i++)
+            sb.Append("[MI]short ").Append(i).Append('\n');
+        sb.Append("{section: Outro}\n");
+        for (var i = 0; i < 6; i++)
+            sb.Append("[MI]fade [SI]out ").Append(i).Append('\n');
+
+        var doc = Doc("Margin Song", "Some Artist", sb.ToString());
+        var page = await OpenReaderAsync(doc, preferredPages: preferred,
+            width: width, height: height, fontScale: fontScale);
+        try
+        {
+            await page.WaitForFunctionAsync(
+                "window.chordDeskState && chordDeskState.layout");
+            Assert.True(await page.EvaluateAsync<int>("chordDeskState.layout[2]") >= 2,
+                "fixture should span multiple pages");
+
+            // the page clones replay every source line exactly once, in
+            // order (section wrappers may re-clone at a split — lines may
+            // not; fixture lines all fit one page so no -pN fragments)
+            var srcIds = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.measure .sheet-line[data-bid]'))"
+                + ".map(e => e.getAttribute('data-bid')))");
+            var cloneIds = await page.EvaluateAsync<string>(
+                "JSON.stringify(Array.from(document.querySelectorAll('.sheet-page .sheet-line[data-bid]'))"
+                + ".map(e => e.getAttribute('data-bid')))");
+            Assert.Equal(srcIds, cloneIds);
+
+            // every lyric on EVERY page sits fully inside its page's clip
+            // edge (overflow is hidden at the padding box — inside the
+            // border). Each page is shown alone — in its real slot — one
+            // at a time, then the original display states are restored.
+            var clipped = await page.EvaluateAsync<int>("""
+                (function () {
+                    const pages = Array.from(document.querySelectorAll('.sheet-page'));
+                    const shown = pages.map(p => p.style.display);
+                    let n = 0;
+                    try {
+                        for (const p of pages) {
+                            pages.forEach(q => { q.style.display = q === p ? '' : 'none'; });
+                            const edge = p.getBoundingClientRect().bottom
+                                - parseFloat(getComputedStyle(p).borderBottomWidth);
+                            p.querySelectorAll('.ly').forEach(ly => {
+                                if (ly.getBoundingClientRect().bottom > edge + 0.5) n++;
+                            });
+                        }
+                    } finally {
+                        pages.forEach((q, i) => { q.style.display = shown[i]; });
+                    }
+                    return n;
+                })()
+                """);
+            Assert.Equal(0, clipped);
         }
         finally
         {

@@ -121,14 +121,15 @@ internal sealed class WindowsExplorerChrome
         buttons.Children.Add(CompactButton(Wuxc.Symbol.Refresh, "Refresh", () => RefreshRequested?.Invoke()));
 
         // hamburger lives in the same row — the app title stays one row up
-        // (a MAUI Window.TitleBar assignment crashes unpackaged, see App)
-        var paneButton = CompactButton(Wuxc.Symbol.GlobalNavigationButton, "Toggle sidebar",
+        // (a MAUI Window.TitleBar assignment crashes unpackaged, see App).
+        // A rail-cell button keeps it on the same centerline as the compact
+        // sidebar below — the fixed first column puts the icon at x=24.
+        var paneButton = RailButton(Wuxc.Symbol.GlobalNavigationButton, "Toggle sidebar",
             () => ToggleSidebarRequested?.Invoke());
-        paneButton.Margin = new Wux.Thickness(6, 0, 0, 0);
         paneButton.VerticalAlignment = Wux.VerticalAlignment.Center;
 
         _topBar = new Wuxc.Grid();
-        _topBar.ColumnDefinitions.Add(new Wuxc.ColumnDefinition { Width = Wux.GridLength.Auto });
+        _topBar.ColumnDefinitions.Add(new Wuxc.ColumnDefinition { Width = new Wux.GridLength(CompactPaneWidth) });
         _topBar.ColumnDefinitions.Add(new Wuxc.ColumnDefinition { Width = new Wux.GridLength(1, Wux.GridUnitType.Star) });
         _topBar.ColumnDefinitions.Add(new Wuxc.ColumnDefinition { Width = Wux.GridLength.Auto });
         Wuxc.Grid.SetColumn(paneButton, 0);
@@ -170,20 +171,23 @@ internal sealed class WindowsExplorerChrome
 
         // explicit compact rail — a pane-only host renders LeftCompact
         // blank, so the collapsed sidebar is a real StackPanel of the same
-        // destinations, toggled by SetSidebarExpanded
+        // destinations, toggled by SetSidebarExpanded. RailButtons center
+        // each 40dp cell inside the fixed-width rail.
         _compactNav = new Wuxc.StackPanel
         {
             Orientation = Wuxc.Orientation.Vertical,
             Spacing = 2,
-            Padding = new Wux.Thickness(2, 4, 2, 4),
+            Width = CompactPaneWidth,
+            HorizontalAlignment = Wux.HorizontalAlignment.Center,
+            Padding = new Wux.Thickness(0, 4, 0, 4),
             Visibility = Wux.Visibility.Collapsed,
         };
-        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Library, "Library", () => LibrarySelected?.Invoke()));
-        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.List, "Setlists", () => SetlistsOverviewSelected?.Invoke()));
-        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Download, "Import", () => ImportRequested?.Invoke()));
-        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Repair, "Tools", () => ToolsRequested?.Invoke()));
-        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Sync, "Sync", () => SyncRequested?.Invoke()));
-        _compactNav.Children.Add(CompactButton(Wuxc.Symbol.Setting, "Settings", () => SettingsRequested?.Invoke()));
+        _compactNav.Children.Add(RailButton(Wuxc.Symbol.Library, "Library", () => LibrarySelected?.Invoke()));
+        _compactNav.Children.Add(RailButton(Wuxc.Symbol.List, "Setlists", () => SetlistsOverviewSelected?.Invoke()));
+        _compactNav.Children.Add(RailButton(Wuxc.Symbol.Download, "Import", () => ImportRequested?.Invoke()));
+        _compactNav.Children.Add(RailButton(Wuxc.Symbol.Repair, "Tools", () => ToolsRequested?.Invoke()));
+        _compactNav.Children.Add(RailButton(Wuxc.Symbol.Sync, "Sync", () => SyncRequested?.Invoke()));
+        _compactNav.Children.Add(RailButton(Wuxc.Symbol.Setting, "Settings", () => SettingsRequested?.Invoke()));
 
         _navFrame = new Wuxc.Grid();
         _navFrame.Children.Add(_nav);
@@ -208,6 +212,7 @@ internal sealed class WindowsExplorerChrome
         _topBar.RequestedTheme = element;
         _tabs.RequestedTheme = element;
         _nav.RequestedTheme = element;
+        _navFrame.RequestedTheme = element; // the compact rail lives here
         var chrome = theme == AppTheme.Dark ? ChromeBrushDark : ChromeBrushLight;
         _topBar.Background = chrome;
         _tabs.Background = chrome;
@@ -226,6 +231,28 @@ internal sealed class WindowsExplorerChrome
             Margin = new Wux.Thickness(6, 3, 6, 3),
             FontSize = 15,
         };
+
+    /// <summary>A fixed 40×40 rail cell — a real <see cref="Wuxc.Button"/>
+    /// (the AppBarButton template is made for a CommandBar and offsets the
+    /// glyph outside one), centered inside <see cref="CompactPaneWidth"/>.</summary>
+    private static Wuxc.Button RailButton(Wuxc.Symbol icon, string label, Action action)
+    {
+        var b = new Wuxc.Button
+        {
+            Content = new Wuxc.SymbolIcon(icon),
+            Width = 40,
+            Height = 40,
+            MinWidth = 0,
+            Padding = new Wux.Thickness(0),
+            HorizontalAlignment = Wux.HorizontalAlignment.Center,
+            HorizontalContentAlignment = Wux.HorizontalAlignment.Center,
+            VerticalContentAlignment = Wux.VerticalAlignment.Center,
+        };
+        Wuxc.ToolTipService.SetToolTip(b, label);
+        Wux.Automation.AutomationProperties.SetName(b, label);
+        b.Click += (_, _) => action();
+        return b;
+    }
 
     private static Wuxc.AppBarButton CompactButton(Wuxc.Symbol icon, string label, Action? action = null)
     {

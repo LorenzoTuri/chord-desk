@@ -62,6 +62,11 @@ public sealed class NativeSongList : ContentView
         };
         row.SetBinding(NativeListRow.TitleProperty, nameof(SongSummary.Title));
         row.SetBinding(NativeListRow.SubtitleProperty, nameof(SongSummary.Artist));
+        // written capo/tone from the chart's own metadata — never the
+        // reader's transposed display
+        row.BindingContextChanged += (_, _) => row.Details = row.BindingContext is SongSummary song
+            ? $"Capo {song.Capo ?? 0}  \u00b7  Tone {(string.IsNullOrWhiteSpace(song.Key) ? "\u2014" : song.Key.Trim())}"
+            : string.Empty;
         var cell = new Grid { Padding = new Thickness(10, 4) };
         cell.SetBinding(SemanticProperties.DescriptionProperty, new Binding(nameof(SongSummary.Title),
             stringFormat: action is null ? "Open {0}" : $"{{0}} — {action}"));

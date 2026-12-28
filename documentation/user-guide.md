@@ -51,6 +51,13 @@ punctuation, ranking title hits first. It can also forgive a small typo in
 longer words. **Artist** and **Tag** narrow the list further. Clear the search
 and reset the pickers to see the whole library.
 
+On wide windows the search, artist, tag and sort controls live in a
+**Filters** card docked right of the list; on narrow screens the same card
+stacks above it (your typed filters survive the change). Each row also
+carries a small **capo / tone** line — the chart's stored `{capo}` and
+`{key}` values, not the reader's transposed display (a missing key shows
+`—`).
+
 **Appearance**: the top of Settings offers **Light**, **Dark** and
 **System** (follow the device's theme). The choice is remembered on this
 device only and applies immediately — the reader switches in place,
@@ -128,7 +135,11 @@ A grid row that opens `|s …` or `|S …` is a **strumming pattern**: the
 strokes render as labelled arrow glyphs — `dn`/`d` ↓, `up`/`u` ↑, `x` ×,
 with `+` accent, `a` arpeggio, `x`/`s` muted/staccato suffixes — `~` is
 the "&" between beats and `.` an empty beat. Lowercase `s` hides the
-bar lines, uppercase `S` keeps them; the strokes never transpose,
+bar lines, uppercase `S` keeps them. A bar-free `|s` row in the
+builder's own shape — stroke cells with `~` subdivisions and `.` rests —
+draws numbered beats `1 & 2 & …` with an under-bracket per beat,
+restarting at each measure; richer rows keep the plain layout. The
+strokes never transpose,
 simplify or open chord diagrams, while real chords in the same row still
 do. **Block → Strumming pattern…** opens a small builder in place of the
 source: pick 2–8 beats, tap the on-beat/& cells to cycle rest → down →
@@ -246,7 +257,11 @@ always get a fresh ID, so they can't clobber an existing chart.
 Open a chart to perform from it. The reader keeps a slim **action row**
 always visible — back, page/song arrows, **Auto**, **Tools** and
 **Live** — with everything else under the Tools panel so the chart stays
-in front on the light sheet over the dark app.
+in front on the light sheet over the dark app. Under the title the chart
+shows its written **Tone** (`{key}`) and **Capo** as bold badges — the
+capo badge mirrors the effective capo including any override — ahead of
+the quieter tempo/tuning line, and section names sit in quiet gray with
+a thin underline.
 
 - **Advance**: on-screen arrows, swipe, or ←/→ keys move one page.
 - **Auto**: starts timed page turns (paged) or smooth scrolling
@@ -301,7 +316,10 @@ in front on the light sheet over the dark app.
 
 ## Tools
 
-The **Tools** page is a standalone chord-diagram explorer: type a chord
+The **Tools** page has three sections — **Chord diagrams**, **Scales**
+and **Exercises**.
+
+**Chord diagrams** is a standalone explorer: type a chord
 name (English or Italian roots — `C`, `F#`, `SOL`, `MIb`) to get a
 suggested voicing. A tuning selector
 covers standard, drop-D, half-step down, DADGAD, open D and open G.
@@ -311,6 +329,16 @@ are offered — step through them with the ◀ ▶ arrows; the fret row under
 the diagram reads low→high (0 open, x muted). These are suggestions, not
 guaranteed fingerings, and uncommon chord spellings may simply report
 "no diagram".
+
+**Scales** draws a five-fret slice of the fretboard: pick a root, a scale
+(major, natural minor, major/minor pentatonic, blues), a fret window and
+a tuning. The root shows as **R** and every other scale note as a dot;
+the scale's notes are listed above the grid. Nothing is saved — each
+pick lasts while you're on the page.
+
+**Exercises** offers two short practice cards per category (Bending,
+Picking, Timing, Legato) — each states a goal and the exact steps at a
+comfortable tempo in standard tuning.
 
 ## Setlists
 
@@ -396,7 +424,12 @@ never checked automatically.
 
 This exchange copies missing items in both directions and syncs song
 deletions through tombstones. It does not overwrite differing versions of
-the same item.
+the same item. A chart that differs only by line endings (CR/CRLF vs LF)
+or a UTF-8 BOM — the usual marks of a foreign editor's save — counts as
+the same item and never conflicts; only real text changes do. Preview
+rows that merely record a deletion marker fold into a collapsed
+"Deletion records only" group at the bottom; tap to expand — actual
+removals, adds and conflicts are always listed directly.
 
 Deleting a chart records a permanent marker file beside it —
 `Songs/<id>.deleted.json` — before the chart and its sidecar move to
