@@ -97,7 +97,8 @@ internal sealed class NativeShell : Shell
                     initialMetadata: draft.SongMetadataSidecar);
                 editor.FirstSaved += saved; // retires the import's inputs only after the first commit
                 OpenModal(editor.CreatePage());
-            })));
+            },
+            scoreDraft => OpenModal(new Songs.ScoreEditorView(features, scoreDraft).CreatePage()))));
         Items.Add(Flyout("Tools", () => new NativeToolsPage(features)));
         Items.Add(Flyout("Sync", () => new NativeSyncPage(features)));
         Items.Add(Flyout("Settings", () => new NativeSettingsPage(features)));

@@ -91,8 +91,9 @@ internal sealed class NativeLibraryPage : ContentPage
                 _status.Text = "That song is no longer in the library.";
                 return;
             }
-            await Navigation.PushModalAsync(
-                new SongEditorView(_f, snapshot.Document, snapshot).CreatePage());
+            await Navigation.PushModalAsync(snapshot.Document.ScoreFile is not null
+                ? new ScoreEditorView(_f, null, snapshot).CreatePage()
+                : new SongEditorView(_f, snapshot.Document, snapshot).CreatePage());
         }
         catch (Exception ex)
         {

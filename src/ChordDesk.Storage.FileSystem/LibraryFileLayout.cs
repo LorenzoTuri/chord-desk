@@ -18,6 +18,10 @@ internal static class LibraryFileLayout
     public const string MetadataPattern = "*" + SyncItemMetadataCodec.FileSuffix;
     public const string DeletionPattern = "*" + SongDeletionCodec.FileSuffix;
     public const string AudioPattern = "*" + SongAudioReference.Extension;
+    /// <summary>Generated score companions — leaf names only; the shape
+    /// check in <see cref="ChordDesk.Core.Songs.ScoreFileReference"/> decides
+    /// whether one is real.</summary>
+    public const string ScorePattern = "score-*";
 
     /// <summary>Name-shape detection only — codec/identity checks decide validity.</summary>
     public static bool IsMetadataName(string name) =>

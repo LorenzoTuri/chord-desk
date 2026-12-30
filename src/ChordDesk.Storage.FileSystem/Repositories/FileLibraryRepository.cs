@@ -333,10 +333,12 @@ public sealed class FileLibraryRepository : ILibraryStorage
                         Key = meta.Key,
                         Capo = meta.Capo,
                         DurationSeconds = meta.DurationSeconds,
+                        ScoreFile = document.ScoreFile,
                     });
 
                 if (string.IsNullOrWhiteSpace(document.Metadata.Title))
                     issues.Add(new LibraryIssue(LibraryIssueKind.MissingTitle, relative, "The sheet has no title; add one before it can be saved."));
+                CheckScoreCompanion(document, relative, issues);
             }
             catch (DecoderFallbackException)
             {
@@ -398,6 +400,44 @@ public sealed class FileLibraryRepository : ILibraryStorage
         return new LibrarySnapshot(songs, setlists, issues);
     }
 
+    /// <summary>Scan-time companion check: a chart that references a score
+    /// file reports the missing or structurally invalid payload as an issue —
+    /// the song itself stays usable, and no other song is discarded.</summary>
+    private void CheckScoreCompanion(SongDocument document, string relative, List<LibraryIssue> issues)
+    {
+        if (document.ScoreFile is not { } leaf)
+            return;
+        var scorePath = Path.Combine(SongsPath, leaf); // leaf is a safe flat name
+        try
+        {
+            EnsureNoReparsePoints(scorePath);
+            var info = new FileInfo(scorePath);
+            if (!info.Exists || IsReparsePoint(scorePath))
+            {
+                issues.Add(new LibraryIssue(LibraryIssueKind.Invalid, relative,
+                    $"The referenced score file '{leaf}' is missing."));
+                return;
+            }
+            if (info.Length < 1 || info.Length > ScoreFileReference.MaxBytes)
+            {
+                issues.Add(new LibraryIssue(LibraryIssueKind.Invalid, relative,
+                    $"The referenced score file '{leaf}' is empty or over the 16 MiB limit."));
+                return;
+            }
+            ScoreFileReference.Validate(leaf, ReadBoundedScore(scorePath));
+        }
+        catch (InvalidDataException ex)
+        {
+            issues.Add(new LibraryIssue(LibraryIssueKind.Invalid, relative, ex.Message));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or InvalidOperationException)
+        {
+            issues.Add(new LibraryIssue(LibraryIssueKind.Unreadable, relative,
+                $"The referenced score file '{leaf}' could not be read: {ex.Message}"));
+        }
+    }
+
     public Task<SongSnapshot?> OpenSongAsync(Guid id, CancellationToken cancellationToken = default)
     {
         EnsureInitialized();
@@ -437,10 +477,12 @@ public sealed class FileLibraryRepository : ILibraryStorage
         {
             string relative;
             bool overwrite;
+            SongDocument? existing = null;
             if (expected is not null && expected.Document.Id == document.Id)
             {
                 var path = ResolveRelative(expected.RelativePath);
-                VerifyExpected(path, expected); // a conflict lands before ANY write
+                var currentBytes = VerifyExpected(path, expected); // a conflict lands before ANY write
+                existing = ChordProCodec.Parse(DecodeUtf8(currentBytes), Path.GetFileName(path));
                 relative = expected.RelativePath;
                 overwrite = true;
             }
@@ -464,14 +506,34 @@ public sealed class FileLibraryRepository : ILibraryStorage
                     "Initial song metadata must describe a new chart with the same id.",
                     nameof(initialMetadata));
 
-            // Referenced PNG + MP3 attachments land before the sidecar+chart
-            // unit — create-only so nothing preexisting is overwritten;
-            // anything written here is removed again if a later write fails.
+            // Chart↔score type can never flip silently on an existing id:
+            // detaching the envelope is refused outright, and a new score
+            // leaf is only an explicit replace when its pending payload is
+            // supplied with the save.
+            if (document.ScoreFile is not null
+                && !ScoreFileReference.BelongsTo(document.ScoreFile, document.Id))
+                throw new ArgumentException(
+                    "The score reference must be a generated score-* name owned by this song's id.",
+                    nameof(document));
+            var oldScore = existing?.ScoreFile;
+            if (oldScore is not null && document.ScoreFile is null)
+                throw new InvalidOperationException(
+                    "A score companion cannot be detached by a plain save — replace it with new score bytes instead.");
+            var retiringScoreLeaf = oldScore is not null && document.ScoreFile is not null
+                && !string.Equals(oldScore, document.ScoreFile, StringComparison.Ordinal)
+                ? oldScore : null;
+            var stagedOldScore = StageScoreForRetire(retiringScoreLeaf);
+
+            // Referenced PNG + MP3 + score attachments land before the
+            // sidecar+chart unit — create-only so nothing preexisting is
+            // overwritten; anything written here is removed again if a later
+            // write fails.
             var createdCompanions = new List<string>();
             try
             {
                 WriteImageAttachments(document, attachments, createdCompanions);
                 WriteAudioAttachments(document, attachments, createdCompanions);
+                WriteScoreAttachment(document, attachments, createdCompanions);
                 SaveItemWithSidecar(target, bytes, overwrite,
                     SyncItemKind.Song, document.Id, initialMetadata,
                     SongResources.ReferencedFiles(document));
@@ -485,6 +547,10 @@ public sealed class FileLibraryRepository : ILibraryStorage
                 }
                 throw;
             }
+            // Commit succeeded — retire the replaced score leaf to a grouped
+            // Trash folder (no tombstone: a replacement is not a deletion).
+            if (retiringScoreLeaf is not null)
+                RetireScoreToTrash(document.Id, retiringScoreLeaf, stagedOldScore);
             _songPaths = new Dictionary<Guid, string>(_songPaths) { [document.Id] = target };
             return Task.FromResult(new SongSnapshot(document, relative, RevisionOf(bytes),
                 LoadReferencedImages(document)));
@@ -560,6 +626,182 @@ public sealed class FileLibraryRepository : ILibraryStorage
             }
             WriteAtomic(target, mp3, overwrite: false);
             created.Add(target);
+        }
+    }
+
+    /// <summary>
+    /// Resolves the score companion for a save. A pending payload keyed under
+    /// the envelope's exact leaf is validated by the score preflight and
+    /// written create-only — an occupied path must carry the identical bytes,
+    /// never a silent substitution. With no payload, the same-leaf metadata
+    /// edit keeps the file that is already there: it must exist and still
+    /// pass validation. Anything else — missing file, bad payload, foreign
+    /// occupied bytes — refuses the save.
+    /// </summary>
+    private void WriteScoreAttachment(SongDocument document, IReadOnlyDictionary<string, byte[]>? attachments, List<string> created)
+    {
+        if (document.ScoreFile is not { } leaf)
+            return;
+        var target = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, leaf));
+        EnsureNoReparsePoints(target); // ancestors must not redirect the read/write out
+
+        if (attachments is not null && attachments.TryGetValue(leaf, out var payload))
+        {
+            ScoreFileReference.Validate(leaf, payload); // refuses the save on bad bytes
+            if (File.Exists(target) || IsReparsePoint(target))
+            {
+                // Occupied: identical bytes are an idempotent re-save —
+                // different content is a hard refusal, not an overwrite.
+                if (IsReparsePoint(target)
+                    || new FileInfo(target).Length != payload.Length
+                    || !ReadBoundedScore(target).AsSpan().SequenceEqual(payload))
+                    throw new IOException($"The score file '{leaf}' already exists with different content.");
+                return;
+            }
+            WriteAtomic(target, payload, overwrite: false);
+            created.Add(target);
+            return;
+        }
+
+        // Metadata edit carrying the same leaf: the referenced payload must
+        // already be on disk and still pass the preflight — a missing or
+        // broken score fails the save rather than committing a dangling
+        // envelope.
+        if (IsReparsePoint(target) || !File.Exists(target))
+            throw new IOException($"The referenced score file '{leaf}' is missing — supply its bytes with the save.");
+        ScoreFileReference.Validate(leaf, ReadBoundedScore(target));
+    }
+
+    /// <summary>One bounded read of a score payload on disk: the leaf
+    /// itself must not be a reparse point (instance callers run the
+    /// boundary-aware <see cref="EnsureNoReparsePoints"/> ancestor walk
+    /// first), the size is checked before allocation on a shared-read
+    /// stream, then an exact read whose length is re-verified — a file that
+    /// grew or shrank mid-read is rejected, never silently trusted.</summary>
+    internal static byte[] ReadBoundedScore(string path)
+    {
+        if (IsReparsePoint(path))
+            throw new InvalidOperationException($"Reparse points and symlinks are not allowed in the library path: {path}");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var length = stream.Length;
+        if (length < 1 || length > ScoreFileReference.MaxBytes)
+            throw new InvalidDataException("The score file is empty or over the 16 MiB limit.");
+        var bytes = new byte[(int)length];
+        stream.ReadExactly(bytes);
+        if (stream.Position != stream.Length)
+            throw new IOException("The score file changed size while being read.");
+        return bytes;
+    }
+
+    /// <summary>Reads the exclusive bytes of a score leaf about to be
+    /// replaced, before any commit — the copy survives even if the later
+    /// move to Trash fails. Null when nothing provable is on disk.</summary>
+    private byte[]? StageScoreForRetire(string? leaf)
+    {
+        if (leaf is null)
+            return null;
+        var path = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, leaf));
+        try
+        {
+            EnsureNoReparsePoints(path);
+            var info = new FileInfo(path);
+            if (!info.Exists || IsReparsePoint(path) || info.Length > ScoreFileReference.MaxBytes)
+                return null;
+            return ReadBoundedScore(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or InvalidOperationException or InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Moves the replaced score leaf into a unique grouped Trash
+    /// folder under its original name (the same convention a deletion uses)
+    /// — or writes the staged copy when the source already vanished. The
+    /// owner-bound leaf guarantees no other chart can reference it, and a
+    /// cleanup failure deliberately leaves the file in Songs/ as a harmless
+    /// orphan rather than failing a save that already committed.</summary>
+    private void RetireScoreToTrash(Guid songId, string leaf, byte[]? staged)
+    {
+        try
+        {
+            var source = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, leaf));
+            if ((!File.Exists(source) || IsReparsePoint(source)) && staged is null)
+                return; // nothing to retire
+            EnsureNoReparsePoints(TrashPath);
+            var groupDir = Path.Combine(TrashPath, $"{songId:D}.{Guid.NewGuid():N}");
+            Directory.CreateDirectory(groupDir);
+            EnsureNoReparsePoints(groupDir);
+            var retired = Path.Combine(groupDir, leaf);
+            if (File.Exists(source) && !IsReparsePoint(source))
+                File.Move(source, retired);
+            else
+                File.WriteAllBytes(retired, staged!);
+            if (Directory.Exists(groupDir) && !Directory.EnumerateFileSystemEntries(groupDir).Any())
+                Directory.Delete(groupDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or InvalidOperationException)
+        {
+            // harmless orphan — the save already committed, so an unmovable
+            // old payload simply stays behind.
+        }
+    }
+
+    /// <summary>
+    /// Returns the score companion bytes the song's CURRENT saved chart
+    /// references — parsed under the mutation gate from the verified chart
+    /// on disk (never from caller-supplied snapshots), bounded at the score
+    /// cap and revalidated by the score preflight. Anything unprovable
+    /// answers null.
+    /// </summary>
+    public Task<byte[]?> OpenSongScoreAsync(Guid songId, CancellationToken cancellationToken = default)
+    {
+        EnsureInitialized();
+        lock (_mutationGate)
+        {
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_songPaths.TryGetValue(songId, out var path)
+                    || IsReparsePoint(path) || !File.Exists(path))
+                    return Task.FromResult<byte[]?>(null);
+                EnsureNoReparsePoints(path);
+
+                // bounded chart read — shared-open, exact length, deny drift
+                byte[] bytes;
+                {
+                    using var chart = new FileStream(
+                        path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var length = chart.Length;
+                    if (length < 1 || length > PortableLibraryFileRules.MaxSheetBytes)
+                        return Task.FromResult<byte[]?>(null);
+                    bytes = new byte[(int)length];
+                    chart.ReadExactly(bytes);
+                    if (chart.Position != chart.Length)
+                        return Task.FromResult<byte[]?>(null); // grew mid-read
+                }
+                var document = ChordProCodec.Parse(DecodeUtf8(bytes), Path.GetFileName(path));
+                if (document.Id != songId)
+                    return Task.FromResult<byte[]?>(null);
+                if (!ScoreFileReference.BelongsTo(document.ScoreFile, songId))
+                    return Task.FromResult<byte[]?>(null);
+
+                var target = ResolveRelative(Relative(LibraryFileLayout.SongsDirectory, document.ScoreFile!));
+                EnsureNoReparsePoints(target);
+                if (!File.Exists(target) || IsReparsePoint(target))
+                    return Task.FromResult<byte[]?>(null);
+                var payload = ReadBoundedScore(target);
+                ScoreFileReference.Validate(document.ScoreFile!, payload);
+                return Task.FromResult<byte[]?>(payload);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or InvalidDataException or DecoderFallbackException or InvalidOperationException
+                or EndOfStreamException)
+            {
+                return Task.FromResult<byte[]?>(null);
+            }
         }
     }
 

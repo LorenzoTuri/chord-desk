@@ -1408,4 +1408,168 @@ public class FolderLibraryExchangeTests
         }
         finally { TryDelete(parent); }
     }
+
+    // ---- score companions (Songs/score-<id>-<guid>.<ext>) ------------------
+
+    private static string ScoreSongSource(Guid id, string title, string leaf) =>
+        $"{{chorddesk_score_v1 {leaf}\n{{title: {title}}}\n{{meta: chorddesk_id {id:D}}}\n\nlyrics\n";
+
+    [Fact]
+    public async Task Score_companion_travels_with_its_chart_both_ways()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var localId = Guid.NewGuid();
+            var localLeaf = ScoreFileReferenceTests.Name(localId);
+            var localScore = ScoreFileReferenceTests.Gp(3);
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{localId:D}.cho"),
+                ScoreSongSource(localId, "Local Score", localLeaf), Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, localLeaf), localScore);
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            var remoteId = Guid.NewGuid();
+            var remoteLeaf = ScoreFileReferenceTests.Name(remoteId);
+            var remoteScore = ScoreFileReferenceTests.Gp(5);
+            File.WriteAllText(Path.Combine(RemoteSongs(dest), $"{remoteId:D}.cho"),
+                ScoreSongSource(remoteId, "Remote Score", remoteLeaf), Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), remoteLeaf), remoteScore);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Equal(2, preview.Entries.Count);
+            Assert.DoesNotContain(preview.Entries, e => e.Direction == FolderExchangeDirection.Conflict);
+
+            var applied = await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.Equal(2, applied);
+
+            Assert.Equal(localScore,
+                File.ReadAllBytes(Path.Combine(RemoteSongs(dest), localLeaf)));
+            Assert.Equal(remoteScore,
+                File.ReadAllBytes(Path.Combine(lib.Repo.SongsPath, remoteLeaf)));
+            // the chart's envelope line travels verbatim
+            Assert.Equal(Utf8NoBom.GetBytes(ScoreSongSource(localId, "Local Score", localLeaf)),
+                File.ReadAllBytes(Path.Combine(RemoteSongs(dest), $"{localId:D}.cho")));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task Identical_score_songs_on_both_sides_are_no_conflict()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var id = Guid.NewGuid();
+            var leaf = ScoreFileReferenceTests.Name(id);
+            var score = ScoreFileReferenceTests.Gp();
+            var chart = ScoreSongSource(id, "Same Score", leaf);
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{id:D}.cho"), chart, Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, leaf), score);
+            File.WriteAllText(Path.Combine(RemoteSongs(dest), $"{id:D}.cho"), chart, Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), leaf), score);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            Assert.Empty(preview.Entries);
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task Same_id_with_a_different_score_payload_conflicts()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var id = Guid.NewGuid();
+            var leaf = ScoreFileReferenceTests.Name(id);
+            var chart = ScoreSongSource(id, "Diverged Score", leaf);
+            var localScore = ScoreFileReferenceTests.Gp(3);
+            var remoteScore = ScoreFileReferenceTests.Gp(5); // same leaf, different bytes
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{id:D}.cho"), chart, Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, leaf), localScore);
+            File.WriteAllText(Path.Combine(RemoteSongs(dest), $"{id:D}.cho"), chart, Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), leaf), remoteScore);
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var entry = Assert.Single(preview.Entries);
+            Assert.Equal(FolderExchangeDirection.Conflict, entry.Direction);
+            Assert.Equal(id, entry.ItemId);
+
+            Assert.Equal(0, await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview));
+            Assert.Equal(localScore, File.ReadAllBytes(Path.Combine(lib.Repo.SongsPath, leaf)));
+            Assert.Equal(remoteScore, File.ReadAllBytes(Path.Combine(RemoteSongs(dest), leaf)));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Theory]
+    [InlineData(true)]  // score file missing entirely
+    [InlineData(false)] // score file present but fails the preflight
+    public async Task Missing_or_invalid_referenced_score_conflicts_both_directions(bool missing)
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var localId = Guid.NewGuid();
+            var localLeaf = ScoreFileReferenceTests.Name(localId);
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{localId:D}.cho"),
+                ScoreSongSource(localId, "Broken Score", localLeaf), Utf8NoBom);
+            if (!missing)
+                File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, localLeaf), "junk"u8.ToArray());
+
+            var dest = PartnerOf(parent);
+            InitRemote(dest);
+            var remoteId = Guid.NewGuid();
+            var remoteLeaf = ScoreFileReferenceTests.Name(remoteId);
+            File.WriteAllText(Path.Combine(RemoteSongs(dest), $"{remoteId:D}.cho"),
+                ScoreSongSource(remoteId, "Healthy", remoteLeaf), Utf8NoBom);
+            File.WriteAllBytes(Path.Combine(RemoteSongs(dest), remoteLeaf), ScoreFileReferenceTests.Gp());
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            var broken = Assert.Single(preview.Entries, e => e.ItemId == localId);
+            Assert.Equal(FolderExchangeDirection.Conflict, broken.Direction);
+            // the healthy remote song still publishes — the conflict is
+            // scoped to its own id
+            Assert.Single(preview.Entries,
+                e => e.ItemId == remoteId && e.Direction == FolderExchangeDirection.ToDevice);
+
+            // nothing for the conflicted id crosses in either direction
+            await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+            Assert.False(File.Exists(Path.Combine(RemoteSongs(dest), $"{localId:D}.cho")));
+            Assert.False(File.Exists(Path.Combine(RemoteSongs(dest), localLeaf)));
+        }
+        finally { TryDelete(parent); }
+    }
+
+    [Fact]
+    public async Task An_unreferenced_score_file_never_travels()
+    {
+        using var lib = new TempLibrary();
+        var parent = NewParent();
+        try
+        {
+            var songId = Guid.NewGuid();
+            File.WriteAllText(Path.Combine(lib.Repo.SongsPath, $"{songId:D}.cho"),
+                SongSource(songId, "Plain"), Utf8NoBom);
+            // a stray score companion no chart references — stays behind,
+            // still occupying its path
+            var stray = ScoreFileReferenceTests.Name(Guid.NewGuid());
+            File.WriteAllBytes(Path.Combine(lib.Repo.SongsPath, stray), ScoreFileReferenceTests.Gp());
+
+            var preview = await Exchange.PreviewFolderExchangeAsync(lib.Repo, parent);
+            await Exchange.ApplyFolderExchangeAsync(lib.Repo, preview);
+
+            Assert.False(File.Exists(Path.Combine(PartnerOf(parent), "Songs", stray)));
+        }
+        finally { TryDelete(parent); }
+    }
 }

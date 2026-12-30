@@ -17,4 +17,8 @@ public sealed record SongSummary(
     public string? Key { get; init; }
     public int? Capo { get; init; }
     public int? DurationSeconds { get; init; }
+
+    /// <summary>The score companion leaf a score-envelope chart references —
+    /// populated by the repository scan, never read per render.</summary>
+    public string? ScoreFile { get; init; }
 }

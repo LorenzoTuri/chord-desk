@@ -18,6 +18,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\ChordDesk.BrowserTests\Fixtures\Score\fixture.gp"
+          Link="Fixtures\fixture.gp"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\ChordDesk.Core\ChordDesk.Core.csproj" />
     <ProjectReference Include="..\..\src\ChordDesk.Importers.AccordiESpartiti\ChordDesk.Importers.AccordiESpartiti.csproj" />
     <ProjectReference Include="..\..\src\ChordDesk.Importers.Web\ChordDesk.Importers.Web.csproj" />

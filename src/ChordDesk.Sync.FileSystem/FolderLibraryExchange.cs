@@ -857,23 +857,25 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
 
         ScanFlat(Path.Combine(root, LibraryFileLayout.SongsDirectory), LibraryFileLayout.SongsDirectory,
             allFiles, nameKeys, ref total, cancellationToken,
-            skipLeaf: static n => n.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase));
+            skipLeaf: static n => n.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase)
+                || ScoreFileReference.IsSafeFileName(n));
         ScanFlat(Path.Combine(root, LibraryFileLayout.SetlistsDirectory), LibraryFileLayout.SetlistsDirectory,
             allFiles, nameKeys, ref total, cancellationToken);
 
-        // Audio travels only attached to a live chart: MP3s skipped above
-        // are read ONCE into memory — but only the names an existing chart
-        // actually references. Orphans and stray MP3s stay untracked (they
-        // still occupy their path for apply preflight).
-        var audioRefs = ReferencedAudioNames(allFiles, cancellationToken);
+        // Audio + score companions travel only attached to a live chart:
+        // the files skipped above are read ONCE into memory — but only the
+        // names an existing chart actually references. Orphans and stray
+        // companions stay untracked (they still occupy their path for apply
+        // preflight).
+        var (audioRefs, scoreRefs) = ReferencedCompanionNames(allFiles, cancellationToken);
         var songsDir = Path.Combine(root, LibraryFileLayout.SongsDirectory);
-        foreach (var name in audioRefs)
+        foreach (var name in audioRefs.Concat(scoreRefs))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var audioPath = Path.Combine(songsDir, name);
-            if (FileLibraryRepository.IsReparsePoint(audioPath) || !File.Exists(audioPath))
+            var companionPath = Path.Combine(songsDir, name);
+            if (FileLibraryRepository.IsReparsePoint(companionPath) || !File.Exists(companionPath))
                 continue;
-            Track(audioPath, LibraryFileLayout.SongsDirectory + "/" + name,
+            Track(companionPath, LibraryFileLayout.SongsDirectory + "/" + name,
                 allFiles, nameKeys, ref total, cancellationToken);
         }
 
@@ -883,13 +885,15 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         return new Scanned(new Inventory(markerHash, items, deletions, allFiles), conflicts);
     }
 
-    /// <summary>The distinct safe audio names referenced by any chart's
-    /// bytes in this scan — parsed through the real codec, never inferred
-    /// from file names.</summary>
-    private static HashSet<string> ReferencedAudioNames(
+    /// <summary>The distinct safe audio and score names referenced by any
+    /// chart's bytes in this scan — parsed through the real codec in one
+    /// pass, never inferred from file names. The codec already proves a
+    /// score envelope is owned by the chart's own id.</summary>
+    private static (HashSet<string> Audio, HashSet<string> Score) ReferencedCompanionNames(
         Dictionary<string, PortableFile> allFiles, CancellationToken cancellationToken)
     {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var audio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var score = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in allFiles.Values)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -902,14 +906,16 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
                 var document = ChordProCodec.Parse(
                     FileLibraryRepository.DecodeUtf8(file.Bytes), Path.GetFileName(relative));
                 foreach (var name in SongAudioReference.ReferencedFiles(document.Metadata))
-                    names.Add(name);
+                    audio.Add(name);
+                if (ScoreFileReference.IsSafeFileName(document.ScoreFile))
+                    score.Add(document.ScoreFile!);
             }
             catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
             {
                 continue; // unparseable chart — no references to honor
             }
         }
-        return names;
+        return (audio, score);
     }
 
     /// <summary>Parses every <c>Songs/&lt;guid&gt;.deleted.json</c> tombstone
@@ -1111,6 +1117,25 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
                     files.Add(mp3);
             }
 
+            // The score companion is part of the song's content — a
+            // referenced score that is missing or fails the bounded
+            // preflight conflicts the id outright, blocking BOTH directions
+            // so a partial or corrupt copy can never land on either side.
+            if (candidate.Document.ScoreFile is { } scoreLeaf)
+            {
+                if (!allFiles.TryGetValue(
+                        (LibraryFileLayout.SongsDirectory + "/" + scoreLeaf).Normalize(NormalizationForm.FormC),
+                        out var score)
+                    || !IsScoreUsable(scoreLeaf, score.Bytes))
+                {
+                    conflicts.Add(new FolderExchangeEntry(
+                        SyncItemKind.Song, candidate.Id, candidate.Name, FolderExchangeDirection.Conflict,
+                        "The score file referenced by this song is missing or invalid — fix it before exchanging."));
+                    continue;
+                }
+                files.Add(score);
+            }
+
             var sidecarRelative = LibraryFileLayout.SongsDirectory + "/" + SyncItemMetadataCodec.FileName(candidate.Id);
             if (allFiles.TryGetValue(sidecarRelative.Normalize(NormalizationForm.FormC), out var sidecar)
                 && TryReadSidecar(sidecar.Bytes, SyncItemKind.Song, candidate.Id))
@@ -1168,6 +1193,21 @@ internal sealed class FolderLibraryExchange : IFolderLibraryExchange, IStagedFol
         }
 
         return items;
+    }
+
+    /// <summary>The bounded score preflight as a boolean — an unreadable
+    /// payload refuses item assembly, never lands as a usable file.</summary>
+    private static bool IsScoreUsable(string leaf, byte[] bytes)
+    {
+        try
+        {
+            ScoreFileReference.Validate(leaf, bytes);
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
     }
 
     private static bool TryReadSidecar(byte[] bytes, SyncItemKind kind, Guid id)

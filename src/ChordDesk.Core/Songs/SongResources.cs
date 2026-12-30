@@ -11,13 +11,17 @@ namespace ChordDesk.Core.Songs;
 public static class SongResources
 {
     /// <summary>Every safe leaf name the song references — images first by
-    /// body order, then audio slots — de-duplicated and sorted
-    /// ordinal-ignore-case so the same song always produces the same list.</summary>
+    /// body order, then audio slots, then the score companion — de-duplicated
+    /// and sorted ordinal-ignore-case so the same song always produces the
+    /// same list.</summary>
     public static IReadOnlyList<string> ReferencedFiles(SongDocument song)
     {
         ArgumentNullException.ThrowIfNull(song);
-        return ChordProImageReference.FindRelativePaths(song.Body)
-            .Concat(SongAudioReference.ReferencedFiles(song.Metadata))
+        var names = ChordProImageReference.FindRelativePaths(song.Body)
+            .Concat(SongAudioReference.ReferencedFiles(song.Metadata));
+        if (ScoreFileReference.IsSafeFileName(song.ScoreFile))
+            names = names.Concat(new[] { song.ScoreFile! });
+        return names
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToArray();

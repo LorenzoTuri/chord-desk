@@ -20,14 +20,18 @@ public sealed class WindowsTransferPicker : ITransferPicker
         return file is null ? null : await file.OpenStreamForReadAsync();
     }
 
-    public async Task<bool> SaveArchiveAsync(string suggestedName, Stream content)
+    public Task<bool> SaveArchiveAsync(string suggestedName, Stream content) =>
+        SaveFileAsync(suggestedName, "Zip archive", ".zip", "application/zip", content);
+
+    public async Task<bool> SaveFileAsync(string suggestedName, string fileTypeLabel,
+        string extension, string mimeType, Stream content)
     {
         var picker = new global::Windows.Storage.Pickers.FileSavePicker
         {
             SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
             SuggestedFileName = suggestedName,
         };
-        picker.FileTypeChoices.Add("Zip archive", new List<string> { ".zip" });
+        picker.FileTypeChoices.Add(fileTypeLabel, new List<string> { extension });
         WinRT.Interop.InitializeWithWindow.Initialize(picker, Hwnd());
 
         var file = await picker.PickSaveFileAsync();

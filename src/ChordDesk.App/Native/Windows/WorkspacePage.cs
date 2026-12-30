@@ -375,7 +375,8 @@ internal sealed class WorkspacePage : ContentPage
                 break;
             case HomeLocation.Import:
                 _importView ??= new NativeImportView(_f,
-                    (draft, saved) => OpenDraftEditorAsync(draft, saved), this);
+                    (draft, saved) => OpenDraftEditorAsync(draft, saved), this,
+                    scoreDraft => OpenScoreDraftTask(scoreDraft, HomeKey));
                 _content.Children.Add(_importView);
                 _crumb.Text = "Import";
                 break;
@@ -722,7 +723,18 @@ internal sealed class WorkspacePage : ContentPage
         {
             if (tab.Snapshot is null)
                 return;
-            OpenEditorTask(null, tab.Snapshot, null, tab);
+            if (tab.Snapshot.Document.ScoreFile is not null)
+                OpenScoreTask(tab.Snapshot, tab);
+            else
+                OpenEditorTask(null, tab.Snapshot, null, tab);
+        };
+        reader.ScoreOptionsRequested += () =>
+        {
+            if (tab.Snapshot is null)
+                return;
+            _ = ScoreActions.ShowAsync(this, _f, reader, tab.Snapshot,
+                (snapshot, pick) => OpenScoreTask(snapshot, tab, pick),
+                () => DeleteSongAsync(tab));
         };
         reader.PrintRequested += () =>
         {
@@ -783,6 +795,25 @@ internal sealed class WorkspacePage : ContentPage
     private void OpenDraftEditorAsync(ChordDesk.Core.Import.ImportDraft? draft, Action? onSaved = null) =>
         OpenEditorTask(draft, expected: null, draft?.Warnings, HomeKey, onSaved);
 
+    /// <summary>Score editors dedup by song id like chart editors — two
+    /// open tasks on one song could overwrite each other's saves.</summary>
+    private void OpenScoreTask(SongSnapshot snapshot, object origin, bool pickOnOpen = false)
+    {
+        var existing = _taskTabs.FirstOrDefault(
+            t => t.View is Songs.ScoreEditorView e && e.SongId == snapshot.Document.Id);
+        if (existing is not null)
+        {
+            SelectTab(existing);
+            return;
+        }
+        OpenTask(new Songs.ScoreEditorView(_f, null, snapshot, TaskHost, pickOnOpen: pickOnOpen), origin);
+    }
+
+    /// <summary>A staged score draft (import/pick) opens its own editor tab —
+    /// fresh ids never collide.</summary>
+    private void OpenScoreDraftTask(ScoreDraft draft, object origin, Action? onSaved = null) =>
+        OpenTask(new Songs.ScoreEditorView(_f, draft, null, TaskHost, onSaved), origin);
+
     /// <summary>Setlist editors dedup by id for the same reason chart
     /// editors do — two drafts of one setlist would overwrite each other.</summary>
     private void OpenSetlistEditorTask(Setlist? setlist, object origin)
@@ -809,7 +840,10 @@ internal sealed class WorkspacePage : ContentPage
             var snapshot = await _session.OpenSongAsync(songId);
             if (snapshot is null)
                 return;
-            OpenEditorTask(null, snapshot, null, HomeKey);
+            if (snapshot.Document.ScoreFile is not null)
+                OpenScoreTask(snapshot, HomeKey);
+            else
+                OpenEditorTask(null, snapshot, null, HomeKey);
         }
         catch (Exception ex)
         {

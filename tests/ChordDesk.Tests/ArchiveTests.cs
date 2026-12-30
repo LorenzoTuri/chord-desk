@@ -140,7 +140,7 @@ public class ArchiveTests
         var names = zip.Entries.Select(e => e.FullName).ToList();
         Assert.Contains("library.json", names);
         // *.metadata.json sidecars (real or export-synthesized) are archive members too
-        Assert.All(names, n => Assert.Matches(@"^(library\.json|Songs/[^/]+\.cho|Songs/[^/]+\.png|Songs/audio-[0-9a-f]{32}\.mp3|Songs/[^/]+\.metadata\.json|Setlists/[^/]+\.json)$", n));
+        Assert.All(names, n => Assert.Matches(@"^(library\.json|Songs/[^/]+\.cho|Songs/[^/]+\.png|Songs/audio-[0-9a-f]{32}\.mp3|Songs/score-[0-9a-f]{32}-[0-9a-f]{32}\.[a-z0-9]+|Songs/[^/]+\.metadata\.json|Setlists/[^/]+\.json)$", n));
         Assert.DoesNotContain(names, n => n.Contains("Trash"));
     }
 
@@ -1085,5 +1085,169 @@ public class ArchiveTests
 
         // enrichment is archive-only — the library's sidecar is byte-identical
         Assert.Equal(legacyBytes, File.ReadAllBytes(sidecarPath));
+    }
+
+    // ---- score companions (flat Songs/score-<id>-<guid>.<ext>) -----------
+
+    private static SongDocument ScoredDoc(string title, string? leaf = null)
+    {
+        var doc = NewDoc(title);
+        return doc with { ScoreFile = leaf ?? ScoreFileReference.Create(doc.Id, ".gp5") };
+    }
+
+    private static string ScoreChart(Guid id, string title, string leaf) =>
+        $"{{chorddesk_score_v1 {leaf}\n{{title: {title}}}\n{{meta: chorddesk_id {id:D}}}\n\nnotes\n";
+
+    [Fact]
+    public async Task Score_companion_round_trips_through_the_archive()
+    {
+        using var source = new TempLibrary();
+        var doc = ScoredDoc("Scored");
+        var payload = ScoreFileReferenceTests.Gp();
+        await source.Repo.SaveSongAsync(doc, null,
+            attachments: new Dictionary<string, byte[]> { [doc.ScoreFile!] = payload });
+        var chartLeaf = Path.GetFileName(
+            (await source.Repo.OpenSongAsync(doc.Id))!.RelativePath);
+
+        using var archive = new MemoryStream();
+        await LibraryArchive.ExportAsync(source.Repo, archive);
+        archive.Position = 0;
+        using (var peek = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true))
+        {
+            Assert.Equal(payload, ReadEntry(peek, $"Songs/{doc.ScoreFile}"));
+            var chart = Utf8NoBom.GetString(ReadEntry(peek, $"Songs/{chartLeaf}"));
+            Assert.StartsWith($"{{chorddesk_score_v1 {doc.ScoreFile}\n", chart);
+        }
+
+        archive.Position = 0;
+        using var target = new TempLibrary();
+        using var prepared = await target.Repo.PrepareRestoreAsync(archive);
+        try
+        {
+            await target.Repo.ApplyRestoreAsync(prepared);
+            var snapshot = await target.Repo.ScanAsync();
+            Assert.Empty(snapshot.Issues);
+            var summary = Assert.Single(snapshot.Songs);
+            Assert.Equal(doc.ScoreFile, summary.ScoreFile);
+            Assert.Equal(payload, await target.Repo.OpenSongScoreAsync(doc.Id));
+            Assert.Equal(payload, File.ReadAllBytes(
+                Path.Combine(target.Repo.SongsPath, doc.ScoreFile!)));
+        }
+        finally
+        {
+            CleanSiblings(target);
+        }
+    }
+
+    [Fact]
+    public async Task Unreferenced_score_companions_do_not_export()
+    {
+        using var source = new TempLibrary();
+        var doc = ScoredDoc("Scored");
+        var payload = ScoreFileReferenceTests.Gp();
+        await source.Repo.SaveSongAsync(doc, null,
+            attachments: new Dictionary<string, byte[]> { [doc.ScoreFile!] = payload });
+        var orphan = ScoreFileReferenceTests.Name(Guid.NewGuid());
+        File.WriteAllBytes(Path.Combine(source.Repo.SongsPath, orphan), payload);
+
+        using var archive = new MemoryStream();
+        await LibraryArchive.ExportAsync(source.Repo, archive);
+        archive.Position = 0;
+        using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
+        Assert.Contains(zip.Entries, e => e.FullName == "Songs/" + doc.ScoreFile);
+        Assert.DoesNotContain(zip.Entries, e => e.FullName == "Songs/" + orphan);
+    }
+
+    [Fact]
+    public async Task Export_fails_when_a_referenced_score_is_missing()
+    {
+        using var lib = new TempLibrary();
+        var id = Guid.NewGuid();
+        var leaf = ScoreFileReferenceTests.Name(id);
+        lib.WriteSong($"{id:D}.cho", ScoreChart(id, "Half Song", leaf));
+
+        using var archive = new MemoryStream();
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.ExportAsync(lib.Repo, archive));
+        Assert.Contains(leaf, ex.Message);
+    }
+
+    [Fact]
+    public async Task Export_fails_when_a_referenced_score_is_corrupted_after_save()
+    {
+        using var source = new TempLibrary();
+        var doc = ScoredDoc("Corrupt On Disk");
+        await source.Repo.SaveSongAsync(doc, null,
+            attachments: new Dictionary<string, byte[]> { [doc.ScoreFile!] = ScoreFileReferenceTests.Gp() });
+        File.WriteAllBytes(Path.Combine(source.Repo.SongsPath, doc.ScoreFile!),
+            "corrupted after save"u8.ToArray());
+
+        using var archive = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.ExportAsync(source.Repo, archive));
+    }
+
+    [Fact]
+    public async Task Restore_rejects_a_score_payload_that_fails_the_preflight()
+    {
+        using var lib = new TempLibrary();
+        var id = Guid.NewGuid();
+        var leaf = ScoreFileReferenceTests.Name(id);
+        using var zip = MakeZipBytes(
+            ("library.json", "{\"version\":1}\n"u8.ToArray()),
+            ($"Songs/{id:D}.cho", Utf8NoBom.GetBytes(ScoreChart(id, "Bad Score", leaf))),
+            ($"Songs/{leaf}", "not a guitar pro file"u8.ToArray()));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.PrepareRestoreAsync(lib.Repo, zip));
+    }
+
+    [Fact]
+    public async Task Restore_rejects_a_chart_whose_score_is_not_in_the_archive()
+    {
+        using var lib = new TempLibrary();
+        var id = Guid.NewGuid();
+        var leaf = ScoreFileReferenceTests.Name(id);
+        using var zip = MakeZipBytes(
+            ("library.json", "{\"version\":1}\n"u8.ToArray()),
+            ($"Songs/{id:D}.cho", Utf8NoBom.GetBytes(ScoreChart(id, "Orphaned", leaf))));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.PrepareRestoreAsync(lib.Repo, zip));
+    }
+
+    [Theory]
+    [InlineData("Songs/score-not-a-name.gp5")]                                       // not the generated shape
+    [InlineData("Songs/score-0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef.GP5")] // not lowercase
+    [InlineData("Elsewhere/score-0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef.gp5")] // outside Songs/
+    public async Task Score_entry_with_an_unsafe_path_is_rejected(string badName)
+    {
+        using var lib = new TempLibrary();
+        using var zip = MakeZipBytes(
+            ("library.json", "{\"version\":1}\n"u8.ToArray()),
+            ("Songs/ok.cho", "{title: ok}\n\nbody\n"u8.ToArray()),
+            (badName, ScoreFileReferenceTests.Gp()));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            LibraryArchive.PrepareRestoreAsync(lib.Repo, zip));
+    }
+
+    [Fact]
+    public async Task Restore_accepts_a_wellformed_score_companion()
+    {
+        using var lib = new TempLibrary();
+        var id = Guid.NewGuid();
+        var leaf = ScoreFileReferenceTests.Name(id);
+        using var zip = MakeZipBytes(
+            ("library.json", "{\"version\":1}\n"u8.ToArray()),
+            ($"Songs/{id:D}.cho", Utf8NoBom.GetBytes(ScoreChart(id, "Packed", leaf))),
+            ($"Songs/{leaf}", ScoreFileReferenceTests.Gp()));
+        var prepared = await LibraryArchive.PrepareRestoreAsync(lib.Repo, zip);
+        try
+        {
+            Assert.Equal(1, prepared.SongCount);
+        }
+        finally
+        {
+            prepared.Dispose();
+            CleanSiblings(lib);
+        }
     }
 }

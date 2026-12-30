@@ -59,7 +59,18 @@ internal sealed class SongPreviewPage : ContentPage
         _reader.EditRequested += async () =>
         {
             if (_snapshot is not null)
-                await Navigation.PushModalAsync(new SongEditorView(_f, _snapshot.Document, _snapshot).CreatePage());
+                await Navigation.PushModalAsync(_snapshot.Document.ScoreFile is not null
+                    ? new ScoreEditorView(_f, null, _snapshot).CreatePage()
+                    : new SongEditorView(_f, _snapshot.Document, _snapshot).CreatePage());
+        };
+        _reader.ScoreOptionsRequested += async () =>
+        {
+            if (_snapshot is null)
+                return;
+            await ScoreActions.ShowAsync(this, _f, _reader, _snapshot,
+                (snapshot, pick) => _ = Navigation.PushModalAsync(
+                    new ScoreEditorView(_f, null, snapshot, pickOnOpen: pick).CreatePage()),
+                DeleteAsync);
         };
         _reader.PrintRequested += () =>
         {

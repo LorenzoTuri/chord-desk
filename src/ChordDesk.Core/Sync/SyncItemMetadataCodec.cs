@@ -35,8 +35,8 @@ public static class SyncItemMetadataCodec
     private const int MaxFingerprintLength = 256;
 
     /// <summary>At most the companion files a chart can reference: 8 images
-    /// + 2 audio attachments.</summary>
-    public const int MaxResources = 10;
+    /// + 2 audio attachments + 1 score companion.</summary>
+    public const int MaxResources = 11;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -178,7 +178,7 @@ public static class SyncItemMetadataCodec
 
     /// <summary>The resources contract — songs only, at most
     /// <see cref="MaxResources"/> case-insensitively distinct names, each a
-    /// safe PNG or MP3 attachment leaf.</summary>
+    /// safe PNG, MP3 or score attachment leaf.</summary>
     private static bool IsValidResources(
         SyncItemKind kind, IReadOnlyList<string>? resources, out string error)
     {
@@ -198,7 +198,10 @@ public static class SyncItemMetadataCodec
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in resources)
         {
-            if (name is null || !ChordProImageReference.IsSafeFileName(name) && !SongAudioReference.IsSafeFileName(name))
+            if (name is null
+                || !ChordProImageReference.IsSafeFileName(name)
+                    && !SongAudioReference.IsSafeFileName(name)
+                    && !ScoreFileReference.IsSafeFileName(name))
             {
                 error = $"'{name}' is not a safe resource leaf name.";
                 return false;

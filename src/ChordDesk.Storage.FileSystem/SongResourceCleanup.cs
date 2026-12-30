@@ -39,7 +39,9 @@ internal static class SongResourceCleanup
     {
         var wanted = new HashSet<string>(
             referenced.Where(n =>
-                ChordProImageReference.IsSafeFileName(n) || SongAudioReference.IsSafeFileName(n)),
+                ChordProImageReference.IsSafeFileName(n)
+                || SongAudioReference.IsSafeFileName(n)
+                || ScoreFileReference.IsSafeFileName(n)),
             StringComparer.OrdinalIgnoreCase);
         if (wanted.Count == 0)
             return Array.Empty<string>(); // nothing to clean

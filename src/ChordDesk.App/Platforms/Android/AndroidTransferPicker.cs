@@ -35,13 +35,17 @@ public sealed class AndroidTransferPicker : ITransferPicker
             TaskScheduler.Default);
     }
 
-    public Task<bool> SaveArchiveAsync(string suggestedName, Stream content)
+    public Task<bool> SaveArchiveAsync(string suggestedName, Stream content) =>
+        SaveFileAsync(suggestedName, "Zip archive", ".zip", "application/zip", content);
+
+    public Task<bool> SaveFileAsync(string suggestedName, string fileTypeLabel,
+        string extension, string mimeType, Stream content)
     {
         var activity = Platform.CurrentActivity
             ?? throw new InvalidOperationException("No foreground activity.");
         var intent = new Intent(Intent.ActionCreateDocument)
             .AddCategory(Intent.CategoryOpenable)
-            .SetType("application/zip")
+            .SetType(mimeType)
             .PutExtra(Intent.ExtraTitle, suggestedName);
 
         var tcs = Begin();

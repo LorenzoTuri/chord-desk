@@ -247,6 +247,16 @@ changed.
   the current library as a new file. Untitled drafts wait for you to set
   a title in the editor; existing charts and sidecars are never
   overwritten.
+- **Guitar Pro / MusicXML** — pick loose `.gp`, `.gpx`, `.gp3`, `.gp4`,
+  `.gp5`, `.musicxml`, `.xml` or `.mxl` files (up to 16 MiB each — a
+  `.mxl` is one score, not a batch archive). One file opens straight into
+  the score editor; several stage a review queue under the buttons where
+  **Open** sends one draft at a time (up to 20 files or 64 MiB staged —
+  anything past that is named and skipped). The editor saves only after
+  its preview actually decodes the file. **songsterr.com** opens the site
+  in your browser: use Songsterr's own download, then import the file —
+  and paste the page link into the score's **Source URL** to keep
+  provenance.
 
 Import drafts carry review warnings (missing title, uncertain chord
 placement, missing chords) — check them before saving. Imported charts
@@ -313,6 +323,37 @@ a thin underline.
   their starting fret — step through the variations with **◀ Prev** /
   **Next ▶**. Tap the dimmed backdrop or **✕** to dismiss it (Back
   closes the popup first). Printouts don't have interactive chords.
+
+## Scores (Guitar Pro / MusicXML)
+
+A Guitar Pro or MusicXML file becomes its own library entry — labeled by
+format in the song list, usable in setlists like any chart, and opened
+in the score reader instead of the chord-sheet view. The notation itself
+is read-only; ChordDesk only edits the library metadata around it.
+
+- **Reading**: the score renders as wrapped tablature by default with a
+  playback toolbar — notation (Score or Tab), wrapped or continuous
+  horizontal layout, track selector, play/pause/stop, cursor, speed,
+  loop and drag-to-select range, mute/solo/volume on the selected track,
+  metronome, count-in and zoom. It all runs offline: the renderer, music
+  font and sound bank ship inside the app.
+- **Practice state**: track, zoom, speed and position are remembered per
+  score on this device — the file is never written.
+- **Score options** (toolbar button): **Details** opens the score editor
+  (title, artist, tags, notes, source URL); **Replace score…** swaps the
+  file while keeping the entry, its metadata and its setlists — the old
+  file moves to Trash without a deletion record, and an invalid
+  replacement leaves the original playable; **Export source file…**
+  writes the original bytes for external editing; **Print** uses the
+  platform's print UI; **Delete** works like any song.
+- **Score editor**: the same task handles a fresh import, metadata edits
+  and file replacement — **Save** only arms once a staged file has
+  decoded in the embedded preview.
+- **Limits**: score import stages at most 20 loose files (no ZIP batch)
+  and there is no direct online score import — download from the source
+  site first. A library that contains scores needs this ChordDesk
+  version or newer on **both** devices you sync — older builds refuse
+  the score records.
 
 ## Tools
 

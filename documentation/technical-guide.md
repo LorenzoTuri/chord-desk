@@ -688,9 +688,12 @@ release key, or run the profile command in the VS terminal.
 - **Entry policy** (restore): only `library.json`, flat `Songs/*.cho`,
   `Setlists/*.json`, flat `Songs/*.png` whose leaf passes the
   ASCII/device-name image-name rules (staged PNG payloads are then verified
-  structurally — signature + IHDR — before the staged scan), and flat
+  structurally — signature + IHDR — before the staged scan), flat
   `Songs/audio-<guidN>.mp3` attachments (staged payloads verified through
-  `SongAudioReference.IsUsable`); rejects
+  `SongAudioReference.IsUsable`), and flat `Songs/score-<idN>-<guidN>.<ext>`
+  score companions (staged payloads verified through
+  `ScoreFileReference.Validate`, and every referenced leaf must be present
+  or the restore is rejected); rejects
   `..`/empty segments, `\`, `:`/absolute paths,
   nesting, wrong extensions, trailing space/dot names (basename too),
   Windows-invalid characters, reserved DOS device basenames
@@ -802,6 +805,51 @@ Canonical form:
   notice and the chart still imports; a valid one is rebound to the
   chart's fresh id with stamps cleared, then re-validated through `Write`
   because canonical encoding can expand past `MaxBytes`.
+
+### Score companions (`{chorddesk_score_v1}`)
+
+A chart can carry a score file (Guitar Pro / MusicXML) as a portable
+companion: `SongDocument.ScoreFile` holds the generated
+`score-<song-id:N>-<guid:N>.<ext>` leaf stored flat in `Songs/`.
+
+- **Envelope line.** `ChordProCodec` serializes it as the very first line
+  `{chorddesk_score_v1 <leaf>` with **no closing brace** — an older build
+  hits it as an unterminated header directive and rejects the record, which
+  is intentional: an old client can never load or sync a score library as
+  if it were an ordinary chart (that is exactly the loss we refuse to
+  hide). Libraries containing score songs are therefore **not** supported
+  for backup/exchange on builds that predate the envelope; the library
+  marker stays `{"version":1}` and sidecar format stays 1.0. Unknown or
+  malformed `chorddesk_score_*` versions and leaves owned by a different
+  song id fail the parse.
+- **`ScoreFileReference`** (`Core/Songs/`): `MaxBytes` 16 MiB, the
+  `.gp3/.gp4/.gp5/.gpx/.gp/.musicxml/.xml/.mxl` extension set, the exact
+  lowercase generated-name shape plus `BelongsTo(leaf, songId)` ownership,
+  and `Validate(leaf, bytes)` — a bounded structure/signature preflight
+  (GP3–5 `FICHIER GUITAR PRO` header, `.gpx` BCFS/BCFZ whole-sector
+  container, `.gp`/`​.mxl` bounded ZIPs requiring `score.gpif` /
+  `META-INF/container.xml` whose inner XML is re-checked with DTD
+  ignored and no external resolution, plain MusicXML
+  `score-partwise`/`score-timewise` root). It never decodes — alphaTab in
+  the WebView remains the only real parser.
+- **Saves** (`SaveSongAsync`): a new or replaced leaf needs its exact
+  payload in `attachments` (validated; occupied names must match
+  byte-for-byte, never substituted); a metadata edit with the same leaf
+  needs none but the existing file must still validate. Detaching the
+  envelope on an existing id refuses; a replace stages the old bytes and
+  retires the old leaf to a grouped `Trash/<id>.<guid>/` folder after
+  commit (no tombstone — cleanup failure leaves a harmless orphan).
+  `OpenSongScoreAsync` returns the bounded validated payload referenced by
+  the CURRENT chart under the mutation gate.
+- **Scan** flags a missing or invalid referenced score as an issue without
+  discarding the song. **Deletes** move the exclusive score leaf to Trash
+  through the same `SongResources`/`SongResourceCleanup` path as audio.
+  **Archive/export** carries only referenced companions, validates
+  captured bytes pre-write, fails on a missing referenced score, and
+  staged restore re-validates payloads and references. **Folder sync**
+  tracks referenced score files in the bounded scan, attaches them before
+  the chart, and conflicts (both directions) any id whose score is missing
+  or invalid.
 
 ## Known limitations (Stage 5)
 

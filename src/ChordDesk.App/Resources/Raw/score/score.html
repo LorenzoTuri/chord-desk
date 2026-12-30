@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Strict CSP: everything comes from this document's own synthetic origin.
+  style-src keeps 'unsafe-inline' because alphaTab injects dynamic CSS and
+  sets element style attributes for the SMuFL font and cursor layers.
+  worker-src keeps 'self' (same-origin Worker) plus 'blob:' as a fallback
+  for engines that wrap worker code in a Blob URL.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>ChordDesk Score</title>
+<link rel="stylesheet" href="score.css">
+</head>
+<body>
+<header id="toolbar">
+  <span class="group">
+    <label for="notation">Notation</label>
+    <select id="notation" title="Notation style">
+      <option value="ScoreTab">Score + Tab</option>
+      <option value="Score">Score</option>
+      <option value="Tab" selected>Tab</option>
+    </select>
+    <select id="layout" title="Layout">
+      <option value="Page" selected>Wrapped</option>
+      <option value="Horizontal">Horizontal</option>
+    </select>
+    <select id="track" title="Track" disabled></select>
+  </span>
+  <span class="group">
+    <button id="play" type="button" disabled>Play</button>
+    <button id="stop" type="button" disabled>Stop</button>
+    <label class="check"><input id="cursor" type="checkbox" checked> Cursor</label>
+    <label for="speed">Speed</label>
+    <select id="speed">
+      <option value="0.5">50%</option>
+      <option value="0.75">75%</option>
+      <option value="1" selected>100%</option>
+      <option value="1.25">125%</option>
+      <option value="1.5">150%</option>
+      <option value="2">200%</option>
+    </select>
+  </span>
+  <span class="group">
+    <label class="check"><input id="loop" type="checkbox"> Loop</label>
+    <button id="clear-range" type="button" disabled>Clear range</button>
+    <span id="range-info" class="info" title="Drag on the score to select a playback range"></span>
+  </span>
+  <span class="group">
+    <button id="mute" type="button" disabled>Mute</button>
+    <button id="solo" type="button" disabled>Solo</button>
+    <label for="volume">Vol</label>
+    <input id="volume" type="range" min="0" max="100" value="100">
+  </span>
+  <span class="group">
+    <label class="check"><input id="metronome" type="checkbox"> Metronome</label>
+    <label class="check"><input id="countin" type="checkbox"> Count-in</label>
+  </span>
+  <span class="group">
+    <button id="zoom-out" type="button" aria-label="Zoom out">&#8722;</button>
+    <span id="zoom-label" class="info">100%</span>
+    <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+  </span>
+  <span id="position" class="info"></span>
+</header>
+<div id="status" role="status">Loading score…</div>
+<div id="viewport"><div id="at"></div></div>
+<script src="alphaTab.min.js"></script>
+<script src="score.js"></script>
+</body>
+</html>

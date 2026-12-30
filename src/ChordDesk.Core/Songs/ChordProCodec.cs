@@ -22,6 +22,15 @@ public static partial class ChordProCodec
     public const string OriginalAudioMetaKey = "chorddesk_audio_original";
     public const string RecordedAudioMetaKey = "chorddesk_audio_recorded";
 
+    /// <summary>Envelope version for charts that reference a score file —
+    /// written as the very first line <c>{chorddesk_score_v1 &lt;leaf&gt;</c>
+    /// with NO closing brace, so codecs that predate the envelope reject the
+    /// record as an unterminated directive instead of silently loading a
+    /// song that lost its score.</summary>
+    public const string ScoreEnvelopeKey = "chorddesk_score_v1";
+    private const string ScoreEnvelopePrefix = "{" + ScoreEnvelopeKey + " ";
+    private const string ScoreEnvelopeMarker = "{chorddesk_score_";
+
     // Sane bounds for custom fields — anything beyond is a hand-edited line
     // kept verbatim in UnknownHeader rather than dropped.
     public const int MaxCustomFields = 100;
@@ -43,6 +52,25 @@ public static partial class ChordProCodec
     public static SongDocument Parse(string source, string fileName)
     {
         ArgumentNullException.ThrowIfNull(source);
+
+        // A score envelope is exactly the first physical line; anything else
+        // in the reserved {chorddesk_score_*} space — a different version, a
+        // closed directive, a malformed leaf — fails loudly rather than
+        // degrading to a chart that lost its score.
+        string? scoreLeaf = null;
+        var firstLine = EnumerateLines(source).FirstOrDefault() ?? string.Empty;
+        var firstTrimmed = firstLine.Trim();
+        if (firstTrimmed.StartsWith(ScoreEnvelopeMarker, StringComparison.Ordinal))
+        {
+            if (!firstTrimmed.StartsWith(ScoreEnvelopePrefix, StringComparison.Ordinal))
+                throw new InvalidDataException(
+                    $"Unsupported score envelope version: \"{firstTrimmed}\"");
+            var leaf = firstTrimmed[ScoreEnvelopePrefix.Length..].Trim();
+            if (!ScoreFileReference.IsSafeFileName(leaf))
+                throw new InvalidDataException($"Malformed score file reference \"{leaf}\".");
+            source = source[firstLine.Length..];
+            scoreLeaf = leaf;
+        }
 
         string? title = null, artist = null, album = null, year = null,
             copyright = null, key = null, tuning = null, tempo = null,
@@ -296,7 +324,10 @@ public static partial class ChordProCodec
         };
 
         var id = embeddedId ?? SongIdentity.FromFileName(fileName);
-        return new SongDocument(id, metadata, body, unknown);
+        if (scoreLeaf is not null && !ScoreFileReference.BelongsTo(scoreLeaf, id))
+            throw new InvalidDataException(
+                $"The score file '{scoreLeaf}' is not owned by this song's id.");
+        return new SongDocument(id, metadata, body, unknown) { ScoreFile = scoreLeaf };
     }
 
     /// <summary>
@@ -311,6 +342,16 @@ public static partial class ChordProCodec
             throw new ArgumentException("A non-empty title is required to save a song.", nameof(document));
 
         var sb = new StringBuilder();
+        if (document.ScoreFile is { } scoreLeaf)
+        {
+            // The envelope is generated names owned by the song's own id —
+            // anything else refuses rather than writing a dangling record.
+            if (!ScoreFileReference.BelongsTo(scoreLeaf, document.Id))
+                throw new ArgumentException(
+                    "The score reference must be a generated score-* name owned by this song's id.",
+                    nameof(document));
+            sb.Append(ScoreEnvelopePrefix).Append(scoreLeaf).Append('\n');
+        }
         sb.Append("{meta: ").Append(IdMetaKey).Append(' ').Append(document.Id.ToString("D")).AppendLine("}");
         AppendDirective(sb, "title", metadata.Title);
         AppendDirective(sb, "subtitle", metadata.Subtitle);

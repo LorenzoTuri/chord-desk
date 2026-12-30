@@ -12,7 +12,8 @@ namespace ChordDesk.Storage.FileSystem.Archive;
 /// <summary>
 /// Single-file library transfer. Archives contain exactly `library.json`,
 /// flat `Songs/*.cho`, safe-named `Songs/*.png`, `<guid>.metadata.json`
-/// sidecars, `<guid>.deleted.json` deletion tombstones and
+/// sidecars, `<guid>.deleted.json` deletion tombstones, referenced
+/// `Songs/audio-*.mp3` and `Songs/score-*` companions, and
 /// `Setlists/*.json` — no Trash, settings or temp state. Export takes an
 /// inventory, hashes each source file before and
 /// after writing under the repository's mutation gate and aborts if the
@@ -117,10 +118,11 @@ public static class LibraryArchive
                     repo.EnsureNoReparsePoints(path);
                     using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
 
-                    // An MP3 is validated BEFORE its entry exists — the exact
-                    // bytes matching the captured inventory hash must also
-                    // pass the same check restore applies, or the whole
-                    // export aborts rather than shipping a rejectable ZIP.
+                    // An MP3 or score file is validated BEFORE its entry
+                    // exists — the exact bytes matching the captured
+                    // inventory hash must also pass the same check restore
+                    // applies, or the whole export aborts rather than
+                    // shipping a rejectable ZIP.
                     byte[]? audioBytes = null;
                     if (leaf.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase))
                     {
@@ -133,6 +135,16 @@ public static class LibraryArchive
                             throw new InvalidDataException(
                                 $"Audio attachment '{leaf}' is not a valid MP3.");
                     }
+                    byte[]? scoreBytes = null;
+                    if (ScoreFileReference.IsSafeFileName(leaf))
+                    {
+                        using var capture = new MemoryStream();
+                        var captured = CopyHashing(source, capture, limit, path, cancellationToken);
+                        if (!string.Equals(captured, initial[path], StringComparison.Ordinal))
+                            throw new IOException($"Library file '{path}' changed during export — the archive was aborted.");
+                        scoreBytes = capture.ToArray();
+                        ScoreFileReference.Validate(leaf, scoreBytes);
+                    }
 
                     var entry = zip.CreateEntry(relative, CompressionLevel.Optimal);
                     entry.LastWriteTime = File.GetLastWriteTimeUtc(path);
@@ -141,6 +153,10 @@ public static class LibraryArchive
                     if (audioBytes is not null)
                     {
                         sink.Write(audioBytes, 0, audioBytes.Length);
+                    }
+                    else if (scoreBytes is not null)
+                    {
+                        sink.Write(scoreBytes, 0, scoreBytes.Length);
                     }
                     else if (relative.StartsWith(LibraryFileLayout.SongsDirectory + "/", StringComparison.OrdinalIgnoreCase)
                         && leaf.EndsWith(SyncItemMetadataCodec.FileSuffix, StringComparison.OrdinalIgnoreCase)
@@ -358,10 +374,10 @@ public static class LibraryArchive
         // orphaned or deleted-chart audio is never exported. The charts in
         // `files` were already reparse-checked and size-capped above; the
         // found MP3s run the same per-file and aggregate caps.
-        var audioRefs = PortableLibraryFileRules.FindReferencedAudioFiles(
-            files.Where(p => p.EndsWith(LibraryFileLayout.SongExtension, StringComparison.OrdinalIgnoreCase)
-                && Path.GetDirectoryName(p)!.Equals(repo.SongsPath, StringComparison.OrdinalIgnoreCase)),
-            cancellationToken);
+        var chartPaths = files.Where(p =>
+            p.EndsWith(LibraryFileLayout.SongExtension, StringComparison.OrdinalIgnoreCase)
+            && Path.GetDirectoryName(p)!.Equals(repo.SongsPath, StringComparison.OrdinalIgnoreCase));
+        var audioRefs = PortableLibraryFileRules.FindReferencedAudioFiles(chartPaths, cancellationToken);
         foreach (var name in audioRefs)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -377,6 +393,30 @@ public static class LibraryArchive
             if (total > MaxExpandedBytes)
                 throw new IOException("The library exceeds the 100 MiB export limit.");
             files.Add(audio);
+        }
+
+        // Score companions travel only when a live chart references them —
+        // but unlike optional audio a REFERENCED score file is part of the
+        // song's content: exporting the chart without it would ship a song
+        // that silently lost its score, so a missing companion fails the
+        // whole export.
+        var scoreRefs = PortableLibraryFileRules.FindReferencedScoreFiles(chartPaths, cancellationToken);
+        foreach (var name in scoreRefs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var score = Path.Combine(repo.SongsPath, name);
+            if (!File.Exists(score))
+                throw new InvalidDataException(
+                    $"Score attachment '{name}' is referenced by a chart but missing — fix the library before exporting.");
+            repo.EnsureNoReparsePoints(score);
+            var length = new FileInfo(score).Length;
+            var limit = PortableLibraryFileRules.EntryByteLimit(name);
+            if (length > limit)
+                throw new IOException($"Library file '{score}' exceeds the {FormatLimit(limit)} limit.");
+            total += length;
+            if (total > MaxExpandedBytes)
+                throw new IOException("The library exceeds the 100 MiB export limit.");
+            files.Add(score);
         }
         if (files.Count > MaxEntries)
             throw new IOException($"The library has more than {MaxEntries} files — too large to export.");
@@ -475,6 +515,24 @@ public static class LibraryArchive
                         throw new InvalidDataException(
                             $"Archive audio 'Songs/{Path.GetFileName(mp3)}' is not an MP3 file — rejected.");
                 }
+                // Extracted score companions must pass the bounded score
+                // preflight — the archive shape guarantees the leaf, this
+                // the container signature and inner XML structure.
+                foreach (var score in Directory.EnumerateFiles(stagedSongs, LibraryFileLayout.ScorePattern))
+                {
+                    var leaf = Path.GetFileName(score);
+                    if (!ScoreFileReference.IsSafeFileName(leaf))
+                        continue; // entry-name gate already rejected bad shapes
+                    try
+                    {
+                        ScoreFileReference.Validate(leaf, FileLibraryRepository.ReadBoundedScore(score));
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        throw new InvalidDataException(
+                            $"Archive score 'Songs/{leaf}' failed validation — rejected: {ex.Message}", ex);
+                    }
+                }
             }
 
             // Validate by scanning the staged copy with a real repository:
@@ -500,6 +558,16 @@ public static class LibraryArchive
 
             var songIds = snapshot.Songs.Select(s => s.Id).ToHashSet();
             var setlistIds = snapshot.Setlists.Select(s => s.Id).ToHashSet();
+            // A referenced score companion must actually be in the archive —
+            // the scan already rejected a missing one as an issue, this is
+            // the explicit belt so no staged restore ships a score-less song.
+            foreach (var song in snapshot.Songs)
+            {
+                if (song.ScoreFile is { } leaf
+                    && !File.Exists(Path.Combine(stagedSongs, leaf)))
+                    throw new InvalidDataException(
+                        $"Song \"{song.Title}\" references score file '{leaf}' that is not in the archive — rejected.");
+            }
             // Sidecar files must belong to a staged item and parse as the
             // matching kind — orphaned or mismatched metadata rejects.
             ValidateMetadata(staging, LibraryFileLayout.SongsDirectory, SyncItemKind.Song, songIds, cancellationToken);
@@ -632,6 +700,15 @@ public static class LibraryArchive
             var audioId = Guid.ParseExact(name.AsSpan("audio-".Length, 32), "N");
             return LibraryFileLayout.SongsDirectory + $"/audio-{audioId:N}.mp3";
         }
+        // Score companions are the only score-* leaves allowed anywhere —
+        // under Songs/ with the exact generated lowercase shape only.
+        if (name.StartsWith("score-", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!dir.Equals(LibraryFileLayout.SongsDirectory, StringComparison.OrdinalIgnoreCase)
+                || !ScoreFileReference.IsSafeFileName(name))
+                throw new InvalidDataException($"Score companion '{fullName}' must be 'Songs/score-<guid>-<guid>.<ext>'.");
+            return LibraryFileLayout.SongsDirectory + "/" + name;
+        }
         // Sync sidecars are the only *.json allowed under Songs/ and the only
         // non-setlist *.json under Setlists/ — the stem must be the item GUID.
         if (LibraryFileLayout.IsDeletionName(name))
@@ -658,7 +735,7 @@ public static class LibraryArchive
             return LibraryFileLayout.SongsDirectory + "/" + name;
         if (dir.Equals(LibraryFileLayout.SetlistsDirectory, StringComparison.OrdinalIgnoreCase) && name.EndsWith(LibraryFileLayout.SetlistExtension, StringComparison.OrdinalIgnoreCase))
             return LibraryFileLayout.SetlistsDirectory + "/" + name;
-        throw new InvalidDataException($"Unexpected archive path '{fullName}' — only library.json, Songs/*.cho, flat Songs/*.png, Songs/audio-<guid>.mp3, Songs/<guid>.deleted.json, Songs|Setlists/<guid>.metadata.json and Setlists/*.json are allowed.");
+        throw new InvalidDataException($"Unexpected archive path '{fullName}' — only library.json, Songs/*.cho, flat Songs/*.png, Songs/audio-<guid>.mp3, Songs/score-<guid>-<guid>.<ext>, Songs/<guid>.deleted.json, Songs|Setlists/<guid>.metadata.json and Setlists/*.json are allowed.");
     }
 
     /// <summary>Human-readable limit for error messages (whole MiB or KiB).</summary>

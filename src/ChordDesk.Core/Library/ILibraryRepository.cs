@@ -49,6 +49,17 @@ public interface ILibraryRepository
         Task.FromResult<Stream?>(null);
 
     /// <summary>
+    /// Returns the bounded, validated bytes of the score companion the
+    /// song's CURRENT saved chart references (<c>score-*</c> beside the
+    /// chart) — the reader loads these directly into memory. Returns null
+    /// when the song/file is missing, the reference is unsafe or not owned
+    /// by the song, or the payload fails the score preflight. Default: no
+    /// score — implementations without companions stay compatible.
+    /// </summary>
+    Task<byte[]?> OpenSongScoreAsync(Guid songId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<byte[]?>(null);
+
+    /// <summary>
     /// Persists a setlist. A null <see cref="Setlist.Revision"/> is
     /// create-only — an existing file is never clobbered. A non-null
     /// revision is an optimistic update verified against the bytes on disk;

@@ -46,15 +46,17 @@ internal static class PortableLibraryFileRules
     }
 
     /// <summary>Per-file size cap: sidecars and tombstones are much smaller
-    /// than sheets; audio attachments get their own bound.</summary>
+    /// than sheets; audio and score companions get their own bounds.</summary>
     internal static long EntryByteLimit(string name) =>
         LibraryFileLayout.IsMetadataName(name)
             ? SyncItemMetadataCodec.MaxBytes
             : LibraryFileLayout.IsDeletionName(name)
                 ? SongDeletionCodec.MaxBytes
-                : name.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase)
-                    ? SongAudioReference.MaxBytes
-                    : MaxSheetBytes;
+                : ScoreFileReference.IsSafeFileName(name)
+                    ? ScoreFileReference.MaxBytes
+                    : name.EndsWith(SongAudioReference.Extension, StringComparison.OrdinalIgnoreCase)
+                        ? SongAudioReference.MaxBytes
+                        : MaxSheetBytes;
 
     /// <summary>
     /// The audio attachment names referenced across the given chart files —
@@ -88,6 +90,40 @@ internal static class PortableLibraryFileRules
             }
             foreach (var name in SongAudioReference.ReferencedFiles(document!.Metadata))
                 names.Add(name);
+        }
+        return names;
+    }
+
+    /// <summary>
+    /// The score companion names referenced across the given chart files —
+    /// same bounded parse rules as <see cref="FindReferencedAudioFiles"/>; a
+    /// chart's envelope already guarantees the leaf is safe and owned by the
+    /// chart's own id, so at most one leaf comes from each chart.
+    /// </summary>
+    internal static HashSet<string> FindReferencedScoreFiles(IEnumerable<string> songPaths, CancellationToken cancellationToken)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        foreach (var path in songPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SongDocument? document = null;
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length > MaxSheetBytes)
+                    continue;
+                document = ChordProCodec.Parse(
+                    utf8.GetString(File.ReadAllBytes(path)), Path.GetFileName(path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException
+                or InvalidDataException or DecoderFallbackException)
+            {
+                continue;
+            }
+            if (ScoreFileReference.IsSafeFileName(document!.ScoreFile))
+                names.Add(document.ScoreFile!);
         }
         return names;
     }

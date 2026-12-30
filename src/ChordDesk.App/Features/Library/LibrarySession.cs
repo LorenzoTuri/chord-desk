@@ -255,6 +255,17 @@ public sealed class LibrarySession : IDisposable
             : Task.Run(() => repo.OpenSongAudioAsync(songId, fileName));
     }
 
+    /// <summary>Returns the bounded, validated bytes of the score companion
+    /// the CURRENT chart references — null when closed, absent or
+    /// unprovable.</summary>
+    public Task<byte[]?> OpenSongScoreAsync(Guid songId, CancellationToken cancellationToken = default)
+    {
+        var repo = _repo;
+        return repo is null
+            ? Task.FromResult<byte[]?>(null)
+            : Task.Run(() => repo.OpenSongScoreAsync(songId, cancellationToken), cancellationToken);
+    }
+
     /// <summary>Saves a setlist. Pass the loaded setlist's
     /// <see cref="Setlist.Revision"/> for an optimistic update; null is a
     /// create-only write. Returns the setlist carrying its new revision.</summary>

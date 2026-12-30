@@ -15,4 +15,10 @@ public interface ITransferPicker
 
     /// <summary>Pick a destination and write the archive; false on cancel or failure.</summary>
     Task<bool> SaveArchiveAsync(string suggestedName, Stream content);
+
+    /// <summary>Pick a destination for any single file — a score source
+    /// export, not just archives. Default: unsupported.</summary>
+    Task<bool> SaveFileAsync(string suggestedName, string fileTypeLabel,
+        string extension, string mimeType, Stream content) =>
+        Task.FromResult(false);
 }

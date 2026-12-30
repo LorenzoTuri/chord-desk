@@ -28,6 +28,7 @@ internal sealed class NativeReaderView : ContentView
 
     private readonly NativeWorkspaceFeatures _f;
     private readonly WebView _web = new();
+    private readonly Scores.NativeScoreView _score = new() { IsVisible = false };
 
     private readonly Button _pagePrev = new() { Text = "◀" };
     private readonly Button _pageNext = new() { Text = "▶" };
@@ -35,6 +36,16 @@ internal sealed class NativeReaderView : ContentView
     private readonly Button _songNext = new() { Text = "Next ⏭" };
     private readonly Button _autoButton = new() { Text = "Auto" };
     private readonly Button _liveButton = new() { Text = "Live" };
+    private readonly Button _toolsButton = new() { Text = "Tools" };
+    private readonly Button _scoreActions = new() { Text = "Score options", IsVisible = false };
+    private readonly Button _livePrev = new() { Text = "◀" };
+    private readonly Button _liveNext = new() { Text = "▶" };
+#if WINDOWS
+    private readonly View _chartActions; // Windows action cluster — hidden for score songs
+#endif
+    private CancellationTokenSource? _scoreLoadCts;
+    private int _scoreLoadSerial;
+    private bool _scoreMode;
     private readonly HorizontalStackLayout _toolbar = new() { Spacing = 6, Padding = new Thickness(8, 4) };
     private readonly View _toolbarChrome; // the whole top row — hidden in Live
     private readonly HorizontalStackLayout _liveBar = new() { Spacing = 6, Padding = new Thickness(8, 4), IsVisible = false };
@@ -96,6 +107,7 @@ internal sealed class NativeReaderView : ContentView
     public event Action? EditRequested;
     public event Action? PrintRequested;
     public event Action? DeleteRequested;
+    public event Action? ScoreOptionsRequested;
     public event Action<int>? SongStepRequested;
     public event Action<bool>? LiveChanged;
 
@@ -132,8 +144,8 @@ internal sealed class NativeReaderView : ContentView
         _songPrev.Clicked += (_, _) => StepSong(-1);
         _songNext.Clicked += (_, _) => StepSong(1);
         _autoButton.Clicked += (_, _) => _ = ToggleAutoAsync();
-        var tools = new Button { Text = "Tools" };
-        tools.Clicked += (_, _) => ToggleTools();
+        _toolsButton.Clicked += (_, _) => ToggleTools();
+        _scoreActions.Clicked += (_, _) => ScoreOptionsRequested?.Invoke();
         _liveButton.Clicked += (_, _) => SetLive(true);
         _toolbar.Children.Add(back);
         _toolbar.Children.Add(_songPrev);
@@ -141,7 +153,8 @@ internal sealed class NativeReaderView : ContentView
         _toolbar.Children.Add(_pagePrev);
         _toolbar.Children.Add(_pageNext);
         _toolbar.Children.Add(_autoButton);
-        _toolbar.Children.Add(tools);
+        _toolbar.Children.Add(_toolsButton);
+        _toolbar.Children.Add(_scoreActions);
         _toolbar.Children.Add(_liveButton);
 
 #if WINDOWS
@@ -175,13 +188,11 @@ internal sealed class NativeReaderView : ContentView
         liveBack.Clicked += (_, _) => { SetLive(false); BackRequested?.Invoke(); };
         var liveExit = new Button { Text = "Exit" };
         liveExit.Clicked += (_, _) => SetLive(false);
-        var livePrev = new Button { Text = "◀" };
-        livePrev.Clicked += (_, _) => _ = StepPageAsync(-1);
-        var liveNext = new Button { Text = "▶" };
-        liveNext.Clicked += (_, _) => _ = StepPageAsync(1);
+        _livePrev.Clicked += (_, _) => _ = StepPageAsync(-1);
+        _liveNext.Clicked += (_, _) => _ = StepPageAsync(1);
         _liveBar.Children.Add(liveBack);
-        _liveBar.Children.Add(livePrev);
-        _liveBar.Children.Add(liveNext);
+        _liveBar.Children.Add(_livePrev);
+        _liveBar.Children.Add(_liveNext);
         _liveBar.Children.Add(liveExit);
 
         // dimmed full-fill backdrop: tapping it dismisses; the card has no
@@ -227,6 +238,7 @@ internal sealed class NativeReaderView : ContentView
         topRow.Add(new ScrollView { Orientation = ScrollOrientation.Horizontal, Content = _toolbar }, 0, 0);
         topRow.Add(actions, 1, 0);
         _toolbarChrome = topRow;
+        _chartActions = actions;
 #else
         _toolbarChrome = _toolbar;
 #endif
@@ -236,6 +248,7 @@ internal sealed class NativeReaderView : ContentView
         grid.Add(_sectionsScroll, 0, 2); // Windows: the workspace hosts the strip
 #endif
         grid.Add(_web, 0, 3);
+        grid.Add(_score, 0, 3); // overlaps _web — only one visible at a time
         grid.Add(_status, 0, 4);
         Grid.SetRowSpan(_liveBar, 5);
         _liveBar.VerticalOptions = LayoutOptions.Start;
@@ -270,7 +283,10 @@ internal sealed class NativeReaderView : ContentView
     {
         var isNewSong = _song?.Document.Id != song.Document.Id;
         _song = song;
-        _chart = SheetParser.ForDocument(song.Document, song.Images);
+        _scoreMode = song.Document.ScoreFile is not null;
+        _chart = _scoreMode
+            ? new SheetChart(null, null, Array.Empty<SheetSection>())
+            : SheetParser.ForDocument(song.Document, song.Images);
         _transpose = _f.Preferences.GetTranspose(song.Document.Id);
         if (isNewSong)
         {
@@ -285,14 +301,85 @@ internal sealed class NativeReaderView : ContentView
             _preferFlats = view.PreferFlats;
             _simplify = view.Simplify;
             _toolsOpen = view.ToolsOpen;
-            if (_toolsOpen)
+            if (_toolsOpen && !_scoreMode)
                 BuildTools();
-            _toolsScroll.IsVisible = !_live && _toolsOpen;
+            _toolsScroll.IsVisible = !_live && !_scoreMode && _toolsOpen;
         }
         _loaded = false;
         RebuildSectionChips();
-        _ = RebuildAsync(keepPosition: false);
+        if (_scoreMode)
+        {
+            _ = LoadScoreAsync(song);
+        }
+        else
+        {
+            CancelScoreLoad();
+            _ = RebuildAsync(keepPosition: false);
+        }
         RefreshChrome();
+    }
+
+    /// <summary>The current song renders through the score reader.</summary>
+    public bool IsScoreMode => _scoreMode;
+
+    /// <summary>Print is offered for scores only when the platform surface
+    /// can actually print the score WebView.</summary>
+    public bool CanPrintScore => _scoreMode;
+
+    /// <summary>Prints the score via the platform print UI; false when the
+    /// engine surface isn't up yet.</summary>
+    public bool PrintScore() => _scoreMode && _score.TryPrint();
+
+    private void CancelScoreLoad()
+    {
+        _scoreLoadSerial++;
+        var cts = _scoreLoadCts;
+        _scoreLoadCts = null;
+        cts?.Cancel();
+        cts?.Dispose();
+        _ = _score.PauseAsync();
+    }
+
+    /// <summary>Fetches the referenced score companion through the session
+    /// and hands the bounded bytes to the WebView reader — superseded or
+    /// timed-out loads just stop reporting; only the latest load paints.
+    /// </summary>
+    private async Task LoadScoreAsync(SongSnapshot song)
+    {
+        CancelScoreLoad();
+        var serial = _scoreLoadSerial;
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        _scoreLoadCts = cts;
+        try
+        {
+            var payload = await _f.Session.OpenSongScoreAsync(song.Document.Id, cts.Token);
+            if (serial != _scoreLoadSerial || cts.IsCancellationRequested)
+                return;
+            if (payload is null)
+            {
+                ShowError("The referenced score file is missing or invalid — check the library or replace it.");
+                return;
+            }
+            await _score.LoadAsync(payload, song.Document.Id, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            if (serial == _scoreLoadSerial)
+                ShowError("The score took too long to load — reopen the song to retry.");
+        }
+        catch (Exception ex)
+        {
+            if (serial == _scoreLoadSerial)
+                ShowError($"Could not load the score: {ex.Message}");
+        }
+        finally
+        {
+            if (serial == _scoreLoadSerial)
+            {
+                _scoreLoadCts = null;
+                cts.Dispose();
+            }
+        }
     }
 
     public void SetSetlist(IReadOnlyList<SetlistEntry>? entries, int index)
@@ -341,7 +428,7 @@ internal sealed class NativeReaderView : ContentView
             DeviceDisplay.Current.KeepScreenOn = true;
             _screenOnApplied = true;
             ApplyReaderTheme(); // may have missed a switch while inactive
-            if (_song is not null)
+            if (_song is not null && !_scoreMode)
             {
                 var view = _f.Preferences.GetSongView(_song.Document.Id);
                 if (view.Simplify != _simplify)
@@ -356,6 +443,8 @@ internal sealed class NativeReaderView : ContentView
         }
         _autoRunning = false;
         _chordOverlay.IsVisible = false; // a hidden reader keeps no popup
+        if (_scoreMode)
+            _ = _score.PauseAsync(); // playback never resumes offscreen
         if (_screenOnApplied)
         {
             _screenOnApplied = false;
@@ -532,6 +621,8 @@ internal sealed class NativeReaderView : ContentView
 
     private void ToggleTools()
     {
+        if (_scoreMode)
+            return; // score songs have no chord tools — Score options instead
         _toolsOpen = !_toolsOpen;
         _toolsScroll.IsVisible = !_live && _toolsOpen;
         if (_toolsOpen)
@@ -591,6 +682,45 @@ internal sealed class NativeReaderView : ContentView
 
     private void RefreshChrome()
     {
+        if (_scoreMode)
+        {
+            // score surface replaces the chart engine: no page stepping,
+            // auto-scroll, chord tools or chart actions — back, setlist
+            // stepping, Live and Score options stay
+            _pagePrev.IsVisible = _pageNext.IsVisible = false;
+            _livePrev.IsVisible = _liveNext.IsVisible = false;
+            _autoButton.IsVisible = false;
+            _toolsButton.IsVisible = false;
+            _toolsScroll.IsVisible = false;
+            _sectionsScroll.IsVisible = false;
+#if WINDOWS
+            _chartActions.IsVisible = false;
+#endif
+            _web.IsVisible = false;
+            _score.IsVisible = true;
+            _scoreActions.IsVisible = true;
+            _songPrev.IsVisible = _songNext.IsVisible = _entries is not null;
+            _songPrev.IsEnabled = AvailableIndex(-1) is not null;
+            _songNext.IsEnabled = AvailableIndex(1) is not null;
+
+            var scoreBits = new List<string> { ScoreKindLabel(_song!.Document.ScoreFile!) };
+            if (_entries is not null)
+                scoreBits.Add($"Song {_entryIndex + 1} of {_entries.Count}");
+            _status.Text = string.Join("  ·  ", scoreBits);
+            return;
+        }
+
+        _scoreActions.IsVisible = false;
+        _score.IsVisible = false;
+        _web.IsVisible = true;
+        _autoButton.IsVisible = true;
+        _toolsButton.IsVisible = true;
+        _livePrev.IsVisible = _liveNext.IsVisible = true;
+#if WINDOWS
+        _chartActions.IsVisible = true;
+#endif
+        _toolsScroll.IsVisible = !_live && _toolsOpen;
+        _sectionsScroll.IsVisible = !_live && _sectionsRow.Children.Count > 0;
         _pagePrev.IsVisible = _pageNext.IsVisible = !_continuous;
         _pagePrev.IsEnabled = CanStepPage(-1);
         _pageNext.IsEnabled = CanStepPage(1);
@@ -614,6 +744,14 @@ internal sealed class NativeReaderView : ContentView
             bits.Add($"Song {_entryIndex + 1} of {_entries.Count}");
         _status.Text = string.Join("  ·  ", bits);
     }
+
+    /// <summary>Display name for the score companion's container kind.</summary>
+    private static string ScoreKindLabel(string leaf) =>
+        Path.GetExtension(leaf) switch
+        {
+            ".musicxml" or ".xml" or ".mxl" => "MusicXML score",
+            _ => "Guitar Pro score",
+        };
 
     private void RebuildSectionChips()
     {
